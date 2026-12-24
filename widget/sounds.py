@@ -67,6 +67,7 @@ def scale_wav_bytes(raw_wav: bytes, volume: float) -> bytes:
 class SoundPlayer:
     def __init__(self) -> None:
         self._raw_cache: dict[str, bytes] = {}
+        self._scaled_cache: dict[tuple[str, int], bytes] = {}
         self._last_press_ts: float = 0.0
         self._last_play_ts: float = 0.0
 
@@ -88,6 +89,7 @@ class SoundPlayer:
 
     def clear_cache(self) -> None:
         self._raw_cache.clear()
+        self._scaled_cache.clear()
 
     def _resolve_path(self, kind: str, sound_set: str, custom_press: str = "", custom_release: str = "") -> Path:
         if kind == "turn_done":
@@ -135,7 +137,12 @@ class SoundPlayer:
             return False
 
         try:
-            scaled = scale_wav_bytes(raw, volume)
+            vol_pct = int(round(max(0.0, min(1.0, float(volume))) * 100))
+            cache_key = (str(path), vol_pct)
+            scaled = self._scaled_cache.get(cache_key)
+            if scaled is None:
+                scaled = scale_wav_bytes(raw, vol_pct / 100.0)
+                self._scaled_cache[cache_key] = scaled
             flags = winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NODEFAULT
             winsound.PlaySound(scaled, flags)
             self._last_play_ts = now

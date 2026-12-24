@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = PLUGIN_ROOT / "assets"
 DEFAULT_MASCOT_PATH = ASSETS_DIR / "gemini-cat.png"
+PIXEL_MASCOT_GIF = ASSETS_DIR / "pixel-hakimi.gif"
+PIXEL_MASCOT_PNG = ASSETS_DIR / "pixel-hakimi.png"
 LOGO_PATH = ASSETS_DIR / "logo.png"
 SOUNDS_DIR = ASSETS_DIR / "sounds"
 
@@ -18,6 +21,7 @@ HOME = Path.home()
 DATA_DIR = HOME / ".gemini" / "antigravity" / "agy-gemini-widget"
 CONFIG_PATH = DATA_DIR / "config.json"
 LEDGER_PATH = DATA_DIR / "ledger.json"
+LEDGER_LOCK_PATH = DATA_DIR / ".ledger.lock"
 CURSORS_PATH = DATA_DIR / "cursors.json"
 CUSTOM_QUOTES_PATH = DATA_DIR / "custom_quotes.json"
 CUSTOM_ASSETS_DIR = DATA_DIR / "custom_assets"
@@ -58,6 +62,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "custom_release_wav": "",
     "volume": 0.6,
     "quote_categories": list(ALL_QUOTE_CATEGORIES),
+    "mascot_preset": "default",  # "default" | "pixel_mini" | "custom"
     "custom_mascot_path": "",
     "agy_quota_enabled": True,
     "hotkey_enabled": True,
@@ -99,7 +104,14 @@ def write_json_atomic(path: Path, data: Any) -> None:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, path)
+        for attempt in range(4):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.015)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -118,6 +130,8 @@ def load_config() -> dict[str, Any]:
                 cfg["api_provider"].update(v)
             else:
                 cfg[k] = v
+        if "mascot_preset" not in raw and str(raw.get("custom_mascot_path") or "").strip():
+            cfg["mascot_preset"] = "custom"
     return cfg
 
 

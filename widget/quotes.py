@@ -168,3 +168,46 @@ def pick_turn_reaction(
             "乖乖记账完毕~ 今天也要优雅写代码哦✦",
         ]
     return chooser.choice(options)
+
+
+BURN_TIERS: list[tuple[int, str, str, str]] = [
+    (50_000, "🌱 刚热身", "额度还满着呢", "今天才烧了这点？大胆造起来，本小姐罩着你喵~"),
+    (300_000, "⚡ 小火慢炖", "算力微温中", "进度条稳稳推进中，再多投喂点硬核需求吧✦"),
+    (1_000_000, "🔥 火力全开", "疯狂炫 Token", "好耶！算力管饱就是爽，今天直接拉满效率！"),
+    (3_000_000, "🚀 算力豪门", "TPU 微微冒烟", "哇塞百万级燃烧！本大小姐的星云核动力全开了✦"),
+    (0, "👑 额度毁灭者", "谷歌妈妈看呆了", "太猛啦！这波烧额度直接封神，记得喝口水歇歇喵！"),
+]
+
+PARTY_QUOTES: list[str] = [
+    "撒花撒花✦ 今天额度管够，放开手脚造起来！",
+    "狂欢模式已开启！星光碎片掉了一地喵~",
+    "好耶！本小姐的 TPU 小宇宙要爆发啦！",
+    "烧额度狂欢日！把堆积的脑洞一次性清空吧✦",
+    "别戳了别戳了，猫耳都炸成小星星啦！",
+    "连击投喂收到！本喵心情值直接拉满 100%！",
+    "小鱼干和 Token 一起管饱，今天最快乐电子猫猫就是我~",
+]
+
+
+def get_burn_tier(total_tokens: int) -> tuple[str, str, str]:
+    """Return (tier_badge, tier_title, tier_quip) for today's token burn."""
+    total = max(0, int(total_tokens))
+    for limit, badge, title, quip in BURN_TIERS:
+        if limit == 0 or total < limit:
+            return badge, title, quip
+    return BURN_TIERS[-1][1], BURN_TIERS[-1][2], BURN_TIERS[-1][3]
+
+
+def pick_party_quote(total_tokens: int, combo_count: int = 0, rng: random.Random | None = None) -> str:
+    """Return a celebratory burn-party or rapid-petting combo quip."""
+    chooser = rng or random
+    if combo_count >= 5:
+        combo_lines = [
+            f"哇！{combo_count} 连戳！猫耳抖成螺旋桨啦喵✦",
+            f"连击 ×{combo_count}！再戳本小姐就要撒星星糖了哦~",
+            "抓到一只疯狂撸猫的人类！好吧准你再撸五下！",
+        ]
+        return chooser.choice(combo_lines)
+    _, _, tier_quip = get_burn_tier(total_tokens)
+    pool = [tier_quip, *PARTY_QUOTES[:4]]
+    return chooser.choice(pool)

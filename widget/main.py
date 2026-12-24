@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import os
+import random
+import subprocess
 import sys
 import threading
 import time
@@ -13,6 +15,82 @@ from typing import Any
 # Allow direct execution: python widget/main.py
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _iter_python_candidates(env_path: str | None = None, prefer_windowless: bool = True) -> list[Path]:
+    """Return deduplicated Python executables found in PATH (plus parent of Scripts/) and conda roots."""
+    exe_name = ("pythonw.exe" if prefer_windowless else "python.exe") if sys.platform == "win32" else "python3"
+    raw_dirs: list[Path] = []
+    path_str = os.environ.get("PATH", "") if env_path is None else env_path
+    for entry in path_str.split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if not entry:
+            continue
+        p = Path(entry)
+        raw_dirs.append(p)
+        if p.name.lower() == "scripts":
+            raw_dirs.append(p.parent)
+
+    conda_prefix = os.environ.get("CONDA_PREFIX", "").strip()
+    if conda_prefix:
+        raw_dirs.append(Path(conda_prefix))
+    home = Path.home()
+    for name in ("miniforge3", "mambaforge", "anaconda3", "miniconda3"):
+        raw_dirs.append(home / name)
+
+    try:
+        self_resolved = Path(sys.executable).resolve()
+    except OSError:
+        self_resolved = Path(sys.executable)
+
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for d in raw_dirs:
+        cand = d / exe_name
+        if not cand.is_file():
+            continue
+        try:
+            key = cand.resolve()
+        except OSError:
+            key = cand
+        if key == self_resolved or key in seen:
+            continue
+        seen.add(key)
+        out.append(cand)
+    return out
+
+
+def _reexec_with_pyside6() -> None:
+    if os.environ.get("AGY_WIDGET_REEXEC") == "1":
+        return
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+    for cand in _iter_python_candidates(prefer_windowless=(sys.platform == "win32")):
+        try:
+            probe = subprocess.run(
+                [str(cand), "-c", "import PySide6, PIL"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=flags,
+            )
+        except Exception:
+            continue
+        if probe.returncode == 0:
+            env = dict(os.environ)
+            env["AGY_WIDGET_REEXEC"] = "1"
+            rc = subprocess.call(
+                [str(cand), str(Path(__file__).resolve()), *sys.argv[1:]],
+                env=env,
+                creationflags=flags,
+            )
+            raise SystemExit(rc)
+
+
+try:
+    import PySide6  # noqa: F401
+except ModuleNotFoundError:
+    _reexec_with_pyside6()
+    raise
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -35,6 +113,7 @@ from PySide6.QtGui import (
     QPainter,
     QPen,
     QPixmap,
+    QPolygonF,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -54,42 +133,91 @@ from widget.paths import (
     CUSTOM_QUOTES_PATH,
     DEFAULT_MASCOT_PATH,
     LOGO_PATH,
+    PIXEL_MASCOT_GIF,
+    PIXEL_MASCOT_PNG,
     load_config,
     read_json,
     save_config,
 )
-from widget.quotes import pick_quote, pick_turn_reaction
+from widget.quotes import get_burn_tier, pick_party_quote, pick_quote, pick_turn_reaction
 from widget.server import WidgetControlServer, notify_existing_instance
 from widget.settings_dialog import SettingsDialog
 from widget.sounds import SoundPlayer
 from widget.win_follow import (
     HotkeyEventFilter,
+    WindowLocationWatcher,
+    ensure_stacked_immediately_above,
     find_antigravity_window,
-    get_foreground_process_info,
+    get_foreground_hwnd_and_pid,
+    get_window_owner,
+    get_window_state,
+    is_window_above,
+    is_window_topmost,
+    is_window_valid,
+    set_window_owner,
+    set_window_topmost,
 )
 
 
 def should_show_in_follow_mode(
     win_exists: bool,
     win_minimized: bool,
-    agy_foreground: bool,
-    is_self_fg: bool,
-    settings_open: bool,
-    menu_open: bool,
-    manual_grace_active: bool,
+    agy_foreground: bool = False,
+    is_self_fg: bool = False,
+    settings_open: bool = False,
+    menu_open: bool = False,
+    manual_grace_active: bool = False,
 ) -> bool:
-    """Return True when the widget should stay visible in Antigravity-follow mode."""
-    if manual_grace_active:
+    """Return True when the widget should stay visible in Antigravity-follow mode.
+
+    Uses Win32 owned-window Z-order (GWLP_HWNDPARENT) so overlapping windows
+    naturally cover both Antigravity and the widget, while clicking another
+    window side-by-side keeps the widget visible on Antigravity.
+    """
+    if manual_grace_active or is_self_fg or settings_open or menu_open:
         return True
     if not win_exists or win_minimized:
         return False
-    return bool(agy_foreground or is_self_fg or settings_open or menu_open)
+    return True
+
+
+def compute_snap_decision(
+    mascot_rect_screen: tuple[float, float, float, float],
+    bounds: tuple[int, int, int, int],
+) -> tuple[str, str, int, int]:
+    """Decide (snap_h, snap_v, free_offset_x, free_offset_y) from the mascot's visual rect."""
+    ml, mt, mr, mb = mascot_rect_screen
+    bl, bt, br, bb = bounds
+    bw = max(1.0, float(br - bl))
+    bh = max(1.0, float(bb - bt))
+    mcx = (ml + mr) / 2.0
+    mcy = (mt + mb) / 2.0
+    rx = (mcx - bl) / bw
+    ry = (mcy - bt) / bh
+
+    if rx < 0.25 or (ml - bl) <= 48:
+        snap_h = "left"
+    elif rx > 0.75 or (br - mr) <= 48:
+        snap_h = "right"
+    else:
+        snap_h = "none"
+
+    if ry < 0.22 or (mt - bt) <= 56:
+        snap_v = "top"
+    elif ry > 0.75 or (bb - mb) <= 48:
+        snap_v = "bottom"
+    else:
+        snap_v = "none"
+
+    free_ox = int(round(ml - bl))
+    free_oy = int(round(mt - bt))
+    return (snap_h, snap_v, free_ox, free_oy)
 
 # Logical base dimensions at scale=1.0
 BASE_MASCOT_W = 148
 BASE_MASCOT_H = 148
-BASE_BUBBLE_W = 246
-BASE_BUBBLE_H = 128
+BASE_BUBBLE_W = 264
+BASE_BUBBLE_H = 152
 BASE_GAP_X = -10  # Slight tuck toward mascot ear
 BASE_GAP_Y = -20
 BASE_PAD = 10
@@ -116,18 +244,31 @@ class GeminiCatWidget(QWidget):
 
         self._mascot_pixmap = QPixmap()
         self._mascot_movie: QMovie | None = None
+        self._is_pixel_mascot = False
+        self._loaded_mascot_key: tuple[str, str] = ("", "")
+        self._loaded_scale = 0.0
+        self._scaled_pm_cache_key: tuple[int, int, int, float, bool] | None = None
+        self._scaled_pm_cache: QPixmap | None = None
         self._flipped = self.cfg.get("snap_h", "right") == "left"
         self._hovered = False
         self._user_hidden = False
         self._follow_hidden = False
         self._menu_open = False
         self._manual_show_until = 0.0
+        self._tracked_hwnd = 0
+        self._owner_attached_hwnd = 0
+        self._last_enum_ts = 0.0
+        self._last_fg_hwnd = 0
+        self._last_zorder_ts = 0.0
+        self._refresh_lock = threading.Lock()
+        self._refresh_in_flight = False
+        self._loc_watcher = WindowLocationWatcher()
 
         # View cycle index: 0=today, 1=last_turn, 2=quota_or_api, 3=quote1, 4=quote2, 5=close
         self._cycle_idx = -1
         self._last_quote_text = ""
 
-        # Animation state
+        # Animation & party particle state
         self._squish_x = 1.0
         self._squish_y = 1.0
         self._squish_target_x = 1.0
@@ -135,6 +276,8 @@ class GeminiCatWidget(QWidget):
         self._squish_vx = 0.0
         self._squish_vy = 0.0
         self._phase = 0.0
+        self._particles: list[dict[str, float | str]] = []
+        self._click_times: list[float] = []
 
         # Thinking indicator
         self._thinking_until = 0.0
@@ -159,10 +302,9 @@ class GeminiCatWidget(QWidget):
         self._hotkey_filter: HotkeyEventFilter | None = None
         self._server: WidgetControlServer | None = None
 
-        # Frameless translucent always-on-top tool window
+        # Frameless translucent tool window (Z-order managed via Win32 owner / topmost)
         self.setWindowFlags(
             Qt.FramelessWindowHint
-            | Qt.WindowStaysOnTopHint
             | Qt.Tool
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -174,7 +316,7 @@ class GeminiCatWidget(QWidget):
         self._load_mascot()
         self._apply_window_size()
         self._snap_anim = QPropertyAnimation(self, b"pos", self)
-        self._snap_anim.setDuration(240)
+        self._snap_anim.setDuration(200)
         self._snap_anim.setEasingCurve(QEasingCurve.OutCubic)
 
         # Auto-close timer for turn cost bubble
@@ -182,15 +324,21 @@ class GeminiCatWidget(QWidget):
         self._turn_close_timer.setSingleShot(True)
         self._turn_close_timer.timeout.connect(self._on_turn_bubble_timeout)
 
+        # Hover grace timer so ⋯ button stays clickable across transparent gaps
+        self._hover_leave_timer = QTimer(self)
+        self._hover_leave_timer.setSingleShot(True)
+        self._hover_leave_timer.setInterval(450)
+        self._hover_leave_timer.timeout.connect(self._on_hover_leave_timeout)
+
         # Animation timer (runs gently for breathing/squish/rolling number/thinking chip)
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(33)
         self._anim_timer.timeout.connect(self._tick_anim)
         self._anim_timer.start()
 
-        # Window follow timer (120ms)
+        # Window follow timer (16ms 60Hz fallback alongside 0ms SetWinEventHook)
         self._follow_timer = QTimer(self)
-        self._follow_timer.setInterval(120)
+        self._follow_timer.setInterval(16)
         self._follow_timer.timeout.connect(self._tick_follow)
         self._follow_timer.start()
 
@@ -236,6 +384,9 @@ class GeminiCatWidget(QWidget):
 
     def _apply_window_size(self) -> None:
         s = self._scale()
+        self._loaded_scale = s
+        self._scaled_pm_cache_key = None
+        self._scaled_pm_cache = None
         w = int((BASE_BUBBLE_W + BASE_MASCOT_W + BASE_GAP_X + BASE_PAD * 2) * s)
         h = int((max(BASE_MASCOT_H, BASE_BUBBLE_H) + 34 + BASE_PAD * 2) * s)
         self.setFixedSize(w, h)
@@ -261,11 +412,24 @@ class GeminiCatWidget(QWidget):
     def _menu_btn_rect(self) -> QRectF:
         s = self._scale()
         mr = self._mascot_rect()
-        sz = 24.0 * s
-        # Place on upper outer corner of mascot
-        x = mr.left() + 4 * s if self._flipped else mr.right() - sz - 4 * s
-        y = mr.top() + 2 * s
+        sz = 26.0 * s
+        # Place neatly near upper outer corner of mascot (within hover-grace zone)
+        x = mr.left() + 6 * s if self._flipped else mr.right() - sz - 6 * s
+        y = mr.top() + 6 * s
         return QRectF(x, y, sz, sz)
+
+    def _resolve_mascot_path(self) -> tuple[Path, bool]:
+        preset = str(self.cfg.get("mascot_preset") or "default")
+        custom = str(self.cfg.get("custom_mascot_path") or "").strip()
+        if preset == "pixel_mini":
+            if PIXEL_MASCOT_GIF.is_file():
+                return PIXEL_MASCOT_GIF, True
+            if PIXEL_MASCOT_PNG.is_file():
+                return PIXEL_MASCOT_PNG, True
+        elif preset == "custom" and custom and Path(custom).is_file():
+            is_px = Path(custom).stem.lower().startswith(("pixel-", "pixel_"))
+            return Path(custom), is_px
+        return DEFAULT_MASCOT_PATH, False
 
     def _load_mascot(self) -> None:
         if self._mascot_movie is not None:
@@ -273,8 +437,14 @@ class GeminiCatWidget(QWidget):
             self._mascot_movie.deleteLater()
             self._mascot_movie = None
 
-        custom = str(self.cfg.get("custom_mascot_path") or "").strip()
-        target = Path(custom) if custom and Path(custom).is_file() else DEFAULT_MASCOT_PATH
+        target, is_pixel = self._resolve_mascot_path()
+        self._is_pixel_mascot = is_pixel
+        self._loaded_mascot_key = (
+            str(self.cfg.get("mascot_preset") or "default"),
+            str(self.cfg.get("custom_mascot_path") or "").strip(),
+        )
+        self._scaled_pm_cache_key = None
+        self._scaled_pm_cache = None
 
         if target.suffix.lower() == ".gif":
             movie = QMovie(str(target))
@@ -286,8 +456,25 @@ class GeminiCatWidget(QWidget):
             pm = QPixmap(str(target))
             if pm.isNull() and target != DEFAULT_MASCOT_PATH:
                 pm = QPixmap(str(DEFAULT_MASCOT_PATH))
+                self._is_pixel_mascot = False
             self._mascot_pixmap = pm
         self.update()
+
+    def set_mascot_preset(self, preset: str) -> None:
+        if preset not in ("default", "pixel_mini", "custom"):
+            preset = "default"
+        self.cfg["mascot_preset"] = preset
+        save_config(self.cfg)
+        self._load_mascot()
+        if hasattr(self, "_a_pixel") and self._a_pixel is not None:
+            self._a_pixel.setChecked(preset == "pixel_mini")
+        if self._settings_dlg and self._settings_dlg.isVisible():
+            self._settings_dlg.sync_mascot_controls()
+        self.spawn_party_particles(10)
+
+    def toggle_pixel_mascot(self) -> None:
+        cur = str(self.cfg.get("mascot_preset") or "default")
+        self.set_mascot_preset("default" if cur == "pixel_mini" else "pixel_mini")
 
     # ---- Tray Icon ----
     def _init_tray(self) -> None:
@@ -308,7 +495,16 @@ class GeminiCatWidget(QWidget):
         a_today.triggered.connect(self.show_today_stat)
         menu.addAction(a_today)
 
+        a_party = QAction("🔥 烧额度狂欢！", self)
+        a_party.triggered.connect(lambda: self.show_party_bubble(0))
+        menu.addAction(a_party)
+
         menu.addSeparator()
+        self._a_pixel = QAction("👾 像素迷你哈基米", self, checkable=True)
+        self._a_pixel.setChecked(str(self.cfg.get("mascot_preset") or "default") == "pixel_mini")
+        self._a_pixel.triggered.connect(lambda checked: self.set_mascot_preset("pixel_mini" if checked else "default"))
+        menu.addAction(self._a_pixel)
+
         self._a_follow = QAction("跟随 Antigravity 窗口", self, checkable=True)
         self._a_follow.setChecked(self.cfg.get("follow_mode", "antigravity") == "antigravity")
         self._a_follow.triggered.connect(self._toggle_follow_mode)
@@ -340,19 +536,68 @@ class GeminiCatWidget(QWidget):
         self.cfg["follow_mode"] = "antigravity" if checked else "desktop"
         save_config(self.cfg)
         self._follow_hidden = False
+        self._sync_zorder_mode(self._tracked_hwnd)
         if not self._user_hidden:
             self.show()
         self._reposition_to_anchor(animate=True)
+
+    def _sync_zorder_mode(self, target_hwnd: int) -> None:
+        widget_hwnd = int(self.winId())
+        mode = self.cfg.get("follow_mode", "antigravity")
+        if mode == "antigravity" and target_hwnd:
+            self._loc_watcher.attach(target_hwnd, self._on_target_moved)
+            ensure_stacked_immediately_above(widget_hwnd, target_hwnd)
+            self._owner_attached_hwnd = get_window_owner(widget_hwnd)
+            return
+
+        self._loc_watcher.detach()
+        if get_window_owner(widget_hwnd) != 0:
+            set_window_owner(widget_hwnd, 0)
+        self._owner_attached_hwnd = 0
+        if mode == "desktop" and not is_window_topmost(widget_hwnd):
+            set_window_topmost(widget_hwnd, True)
+
+    def _on_target_moved(self) -> None:
+        """Called synchronously by Win32 SetWinEventHook on every pixel of AGY window move/resize."""
+        if self._dragging or self._user_hidden:
+            return
+        if self.cfg.get("follow_mode", "antigravity") != "antigravity":
+            return
+        if not self._tracked_hwnd:
+            return
+        st = get_window_state(self._tracked_hwnd)
+        if st is None:
+            return
+        bounds, minimized = st
+        if minimized:
+            if not self._follow_hidden or self.isVisible():
+                self._follow_hidden = True
+                self.hide()
+            return
+        if self._follow_hidden and not self._user_hidden:
+            self._follow_hidden = False
+            self.show()
+        target = self._compute_anchor_pos(bounds)
+        if target != self.pos():
+            if self._snap_anim.state() == QPropertyAnimation.Running:
+                self._snap_anim.stop()
+            self.move(target)
 
     # ---- Positioning & Window Follow ----
     def _target_bounds(self) -> tuple[int, int, int, int, bool]:
         """Return (left, top, right, bottom, is_minimized)."""
         mode = self.cfg.get("follow_mode", "antigravity")
         if mode == "antigravity":
+            if self._tracked_hwnd and is_window_valid(self._tracked_hwnd):
+                st = get_window_state(self._tracked_hwnd)
+                if st is not None:
+                    b, minimized = st
+                    return b[0], b[1], b[2], b[3], minimized
             win = find_antigravity_window()
             if win is not None:
-                _, bounds, minimized, _is_fg = win
-                return bounds[0], bounds[1], bounds[2], bounds[3], minimized
+                self._tracked_hwnd = win[0]
+                bounds = win[1]
+                return bounds[0], bounds[1], bounds[2], bounds[3], win[2]
 
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
@@ -362,8 +607,9 @@ class GeminiCatWidget(QWidget):
 
     def _geometry_snapshot(self) -> dict[str, Any]:
         mode = self.cfg.get("follow_mode", "antigravity")
-        win = find_antigravity_window() if mode == "antigravity" else None
         l, t, r, b, minimized = self._target_bounds()
+        widget_hwnd = int(self.winId())
+        real_owner = get_window_owner(widget_hwnd)
         return {
             "visible": bool(self.isVisible()),
             "pos": [int(self.x()), int(self.y())],
@@ -371,7 +617,11 @@ class GeminiCatWidget(QWidget):
             "bounds": [int(l), int(t), int(r), int(b)],
             "minimized": bool(minimized),
             "follow_mode": mode,
-            "agy_foreground": bool(win[3]) if win is not None else False,
+            "mascot_preset": str(self.cfg.get("mascot_preset") or "default"),
+            "tracked_hwnd": int(self._tracked_hwnd),
+            "owner_hwnd": int(real_owner),
+            "topmost": bool(is_window_topmost(widget_hwnd)),
+            "above_host": bool(is_window_above(widget_hwnd, self._tracked_hwnd)) if self._tracked_hwnd else False,
         }
 
     def _compute_anchor_pos(self, bounds: tuple[int, int, int, int]) -> QPoint:
@@ -380,45 +630,64 @@ class GeminiCatWidget(QWidget):
         snap_v = self.cfg.get("snap_v", "bottom")
         ox = int(self.cfg.get("offset_x", 24))
         oy = int(self.cfg.get("offset_y", 32))
+        mr = self._mascot_rect()
 
         if snap_h == "left":
-            x = left + 8
+            mascot_left = left + 8.0
         elif snap_h == "right":
-            x = right - self.width() - 8
+            mascot_left = right - 8.0 - mr.width()
         else:
-            x = left + ox
+            mascot_left = left + float(ox)
+            mascot_left = max(left + 4.0, min(right - mr.width() - 4.0, mascot_left))
 
         if snap_v == "top":
-            y = top + 36
+            mascot_top = top + 42.0
         elif snap_v == "bottom":
-            y = bottom - self.height() - 12
+            mascot_top = bottom - 8.0 - mr.height()
         else:
-            y = top + oy
+            mascot_top = top + float(oy)
+            mascot_top = max(top + 36.0, min(bottom - mr.height() - 4.0, mascot_top))
 
-        # Clamp strictly within bounds
-        x = max(left - int(self.width() * 0.2), min(right - int(self.width() * 0.8), x))
-        y = max(top, min(bottom - self.height() + 6, y))
+        win_x = mascot_left - mr.left()
+        win_y = mascot_top - mr.top()
 
-        # Also clamp strictly inside the containing screen's availableGeometry
-        # so the mascot never sinks below the taskbar or goes off-screen.
-        cx = int(x + self.width() / 2)
-        cy = int(y + self.height() / 2)
+        # Clamp strictly so the mascot rect stays 100% inside the containing screen's availableGeometry
+        cx = int(win_x + mr.center().x())
+        cy = int(win_y + mr.center().y())
         screen = QGuiApplication.screenAt(QPoint(cx, cy)) or QGuiApplication.primaryScreen()
         if screen is not None:
             geo = screen.availableGeometry()
-            x = max(geo.left(), min(geo.right() - self.width() + 1, x))
-            y = max(geo.top(), min(geo.bottom() - self.height() + 1, y))
-        return QPoint(int(x), int(y))
+            min_win_x = geo.left() - mr.left()
+            max_win_x = (geo.right() + 1) - mr.right()
+            min_win_y = geo.top() - mr.top()
+            max_win_y = (geo.bottom() + 1) - mr.bottom()
+            win_x = max(min_win_x, min(max_win_x, win_x))
+            win_y = max(min_win_y, min(max_win_y, win_y))
+
+            # If bubble is visible and room permits, keep bubble inside screen horizontally too
+            if self.bubble.visible and self.width() <= geo.width():
+                win_x = max(float(geo.left()), min(float(geo.right() + 1 - self.width()), win_x))
+        return QPoint(int(round(win_x)), int(round(win_y)))
 
     def _reposition_to_anchor(self, animate: bool = False) -> None:
         l, t, r, b, minimized = self._target_bounds()
         if minimized and self.cfg.get("follow_mode") == "antigravity":
             return
-        self._flipped = self.cfg.get("snap_h", "right") == "left"
+
+        old_flipped = self._flipped
+        old_mascot_x = self.x() + self._mascot_rect().left()
+        new_flipped = self.cfg.get("snap_h", "right") == "left"
+        self._flipped = new_flipped
         target = self._compute_anchor_pos((l, t, r, b))
+
         if animate and self.isVisible():
+            start_pos = self.pos()
+            if new_flipped != old_flipped:
+                # Keep the mascot's visual X continuous across the mirror flip (no teleport jump!)
+                start_pos = QPoint(int(round(old_mascot_x - self._mascot_rect().left())), self.y())
+                self.move(start_pos)
             self._snap_anim.stop()
-            self._snap_anim.setStartValue(self.pos())
+            self._snap_anim.setStartValue(start_pos)
             self._snap_anim.setEndValue(target)
             self._snap_anim.start()
         else:
@@ -428,20 +697,41 @@ class GeminiCatWidget(QWidget):
     def _tick_follow(self) -> None:
         if self._dragging or self._user_hidden:
             return
-        if self._snap_anim.state() == QPropertyAnimation.Running:
-            return
 
         mode = self.cfg.get("follow_mode", "antigravity")
         if mode == "antigravity":
-            win = find_antigravity_window()
-            fg_pid, _fg_exe = get_foreground_process_info()
+            now = time.monotonic()
+            # Re-enumerate only when cached HWND is missing/invalid or every 1.5s
+            if (
+                not self._tracked_hwnd
+                or not is_window_valid(self._tracked_hwnd)
+                or (now - self._last_enum_ts) >= 1.5
+            ):
+                self._last_enum_ts = now
+                win = find_antigravity_window()
+                if win is not None:
+                    self._tracked_hwnd = int(win[0])
+                else:
+                    self._tracked_hwnd = 0
+
+            fg_hwnd, fg_pid = get_foreground_hwnd_and_pid()
+            if (
+                fg_hwnd != self._last_fg_hwnd
+                or self._tracked_hwnd != self._owner_attached_hwnd
+                or (now - self._last_zorder_ts) >= 0.25
+            ):
+                self._last_fg_hwnd = fg_hwnd
+                self._last_zorder_ts = now
+                self._sync_zorder_mode(self._tracked_hwnd)
+
+            st = get_window_state(self._tracked_hwnd) if self._tracked_hwnd else None
             is_self_fg = fg_pid == os.getpid()
             settings_open = bool(self._settings_dlg and self._settings_dlg.isVisible())
-            manual_grace = time.monotonic() < self._manual_show_until
+            manual_grace = now < self._manual_show_until
             should_show = should_show_in_follow_mode(
-                win_exists=(win is not None),
-                win_minimized=bool(win[2]) if win is not None else False,
-                agy_foreground=bool(win[3]) if win is not None else False,
+                win_exists=(st is not None),
+                win_minimized=bool(st[1]) if st is not None else False,
+                agy_foreground=False,
                 is_self_fg=is_self_fg,
                 settings_open=settings_open,
                 menu_open=self._menu_open,
@@ -456,21 +746,24 @@ class GeminiCatWidget(QWidget):
             if self._follow_hidden and not self._user_hidden:
                 self._follow_hidden = False
                 self.show()
+                self._sync_zorder_mode(self._tracked_hwnd)
 
-            if win is not None:
-                target = self._compute_anchor_pos(win[1])
-                if (target - self.pos()).manhattanLength() > 2:
+            if st is not None and self._snap_anim.state() != QPropertyAnimation.Running:
+                target = self._compute_anchor_pos(st[0])
+                if target != self.pos():
                     self.move(target)
             return
 
-        # Desktop free-standing mode: always visible unless user hid it
+        # Desktop free-standing mode: always topmost & visible unless user hid it
+        self._sync_zorder_mode(0)
         if self._follow_hidden and not self._user_hidden:
             self._follow_hidden = False
             self.show()
-        l, t, r, b, _ = self._target_bounds()
-        target = self._compute_anchor_pos((l, t, r, b))
-        if (target - self.pos()).manhattanLength() > 2:
-            self.move(target)
+        if self._snap_anim.state() != QPropertyAnimation.Running:
+            l, t, r, b, _ = self._target_bounds()
+            target = self._compute_anchor_pos((l, t, r, b))
+            if target != self.pos():
+                self.move(target)
 
     def reset_position(self) -> None:
         self.cfg["snap_h"] = "right"
@@ -486,19 +779,28 @@ class GeminiCatWidget(QWidget):
 
     # ---- Background Data Refresh ----
     def refresh_all_async(self) -> None:
+        with self._refresh_lock:
+            if self._refresh_in_flight:
+                return
+            self._refresh_in_flight = True
+
         def _worker() -> None:
-            scan_transcripts_today()
-            snap = get_status_snapshot()
-            self._scan_updated.emit(snap)
+            try:
+                scan_transcripts_today()
+                snap = get_status_snapshot()
+                self._scan_updated.emit(snap)
 
-            if self.cfg.get("agy_quota_enabled", True):
-                agy = fetch_agy_usage(timeout_sec=8.0)
-                self._agy_updated.emit(agy)
+                if self.cfg.get("agy_quota_enabled", True):
+                    agy = fetch_agy_usage(timeout_sec=8.0)
+                    self._agy_updated.emit(agy)
 
-            ap = self.cfg.get("api_provider", {})
-            if ap.get("type", "none") != "none":
-                api = fetch_api_balance(ap, use_cache=True)
-                self._api_updated.emit(api)
+                ap = self.cfg.get("api_provider", {})
+                if ap.get("type", "none") != "none":
+                    api = fetch_api_balance(ap, use_cache=True)
+                    self._api_updated.emit(api)
+            finally:
+                with self._refresh_lock:
+                    self._refresh_in_flight = False
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -531,8 +833,8 @@ class GeminiCatWidget(QWidget):
     def show_today_stat(self, animate_roll: bool = True) -> None:
         if not self.cfg.get("bubble_enabled", True) or self.bubble.cost_bubble_active:
             return
+        self._turn_close_timer.stop()
         today = self._status.get("today", {})
-        inp = int(today.get("input_tokens", 0))
         total = int(today.get("total_tokens", 0))
         cache_pct = float(self._status.get("cache_ratio", 0.0)) * 100.0
         usd = float(today.get("est_usd", 0.0))
@@ -562,6 +864,7 @@ class GeminiCatWidget(QWidget):
     def show_last_turn_stat(self) -> None:
         if not self.cfg.get("bubble_enabled", True):
             return
+        self._turn_close_timer.stop()
         t = self._status.get("last_turn")
         if not t:
             self.bubble = BubbleState(
@@ -594,6 +897,7 @@ class GeminiCatWidget(QWidget):
     def show_quota_or_api(self) -> None:
         if not self.cfg.get("bubble_enabled", True):
             return
+        self._turn_close_timer.stop()
         if self._api_status.get("ok"):
             bal = float(self._api_status.get("balance", 0.0))
             cur = self._api_status.get("currency", "CNY")
@@ -632,6 +936,7 @@ class GeminiCatWidget(QWidget):
     def show_random_quote(self, cycle_slot: int = 3) -> None:
         if not self.cfg.get("bubble_enabled", True):
             return
+        self._turn_close_timer.stop()
         custom = read_json(CUSTOM_QUOTES_PATH, [])
         cat, text = pick_quote(
             self.cfg.get("quote_categories"),
@@ -681,6 +986,64 @@ class GeminiCatWidget(QWidget):
             volume=float(self.cfg.get("volume", 0.6)),
             enabled=bool(self.cfg.get("sound_enabled", True)),
         )
+        self.update()
+
+    def spawn_party_particles(self, count: int = 18) -> None:
+        s = self._scale()
+        mr = self._mascot_rect()
+        palette = ("#A8B2FF", "#E692F2", "#FCD660", "#C4E8FF", "#FF8AC4", "#FFFFFF")
+        kinds = ("star", "heart", "pixel")
+        cx = mr.center().x()
+        cy = mr.top() + mr.height() * 0.28
+        for _ in range(max(1, int(count))):
+            angle = random.uniform(-math.pi * 0.88, -math.pi * 0.12)
+            speed = random.uniform(2.2, 5.6) * s
+            life = random.uniform(0.85, 1.45)
+            self._particles.append({
+                "x": cx + random.uniform(-mr.width() * 0.26, mr.width() * 0.26),
+                "y": cy + random.uniform(-mr.height() * 0.10, mr.height() * 0.16),
+                "vx": math.cos(angle) * speed,
+                "vy": math.sin(angle) * speed - random.uniform(0.6, 1.8) * s,
+                "size": random.uniform(3.5, 6.5) * s,
+                "life": life,
+                "max_life": life,
+                "color": random.choice(palette),
+                "kind": random.choice(kinds),
+            })
+        if len(self._particles) > 80:
+            del self._particles[:-80]
+        self.update()
+
+    def show_party_bubble(self, combo_count: int = 0) -> None:
+        self._turn_close_timer.stop()
+        self.spawn_party_particles(20)
+        self._squish_vy -= 0.14
+        self._squish_vx += 0.08
+        self.sound_player.play(
+            "turn_done",
+            sound_set=str(self.cfg.get("sound_set", "meow")),
+            volume=float(self.cfg.get("volume", 0.6)),
+            enabled=bool(self.cfg.get("sound_enabled", True)),
+        )
+        if not self.cfg.get("bubble_enabled", True):
+            self.update()
+            return
+        today = self._status.get("today", {})
+        total = int(today.get("total_tokens", 0))
+        usd = float(today.get("est_usd", 0.0))
+        sym, val, _ = self._fmt_cost(usd)
+        cost_str = f"{sym}{val:.2f}" if sym == "¥" else f"{sym}{val:.4f}"
+        badge, tier_title, _ = get_burn_tier(total)
+        self.bubble = BubbleState(
+            visible=True,
+            mode="party",
+            badge=badge,
+            label=f"今日已烧 {_fmt_tok(total)} · {cost_str}",
+            hero=f"连戳 ×{combo_count}!" if combo_count >= 5 else tier_title,
+            hint=pick_party_quote(total, combo_count=combo_count),
+            cost_bubble_active=False,
+        )
+        self._turn_close_timer.start(7000)
         self.update()
 
     def show_welcome_bubble(self, text: str | None = None) -> None:
@@ -752,7 +1115,7 @@ class GeminiCatWidget(QWidget):
             self._follow_hidden = False
             self._manual_show_until = time.monotonic() + 2.5
             self.show()
-            self.raise_()
+            self._sync_zorder_mode(self._tracked_hwnd)
             if payload.get("welcome"):
                 self.show_welcome_bubble(payload.get("text"))
         elif cmd == "hide":
@@ -764,6 +1127,14 @@ class GeminiCatWidget(QWidget):
             self.refresh_all_async()
         elif cmd == "quote":
             self.show_random_quote()
+        elif cmd == "party":
+            self.show_party_bubble(int(payload.get("combo", 0) or 0))
+        elif cmd == "mascot":
+            preset = str(payload.get("preset") or "").strip()
+            if preset in ("default", "pixel_mini", "custom"):
+                self.set_mascot_preset(preset)
+            else:
+                self.toggle_pixel_mascot()
         elif cmd == "quit":
             self.quit_app()
 
@@ -777,6 +1148,7 @@ class GeminiCatWidget(QWidget):
             self._manual_show_until = time.monotonic() + 2.5
             self.show()
             self._reposition_to_anchor(animate=False)
+            self._sync_zorder_mode(self._tracked_hwnd)
 
     # ---- Animation Tick ----
     def _tick_anim(self) -> None:
@@ -811,8 +1183,66 @@ class GeminiCatWidget(QWidget):
         if self.cfg.get("breath_enabled", True) and self.isVisible():
             dirty = True
 
+        # Celebratory party / petting sparkles
+        if self._particles:
+            s = self._scale()
+            gravity = 0.28 * s
+            alive: list[dict[str, float | str]] = []
+            for p in self._particles:
+                life = float(p["life"]) - 0.033
+                if life <= 0:
+                    continue
+                vy = float(p["vy"]) + gravity
+                p["x"] = float(p["x"]) + float(p["vx"])
+                p["y"] = float(p["y"]) + vy
+                p["vy"] = vy
+                p["life"] = life
+                alive.append(p)
+            self._particles = alive
+            dirty = True
+
         if dirty:
             self.update()
+
+    def _draw_particles(self, painter: QPainter) -> None:
+        if not self._particles:
+            return
+        painter.save()
+        painter.setPen(QPen(QColor("#3B2D7A"), 1.0))
+        for p in self._particles:
+            life = float(p["life"])
+            max_life = max(0.01, float(p["max_life"]))
+            alpha = max(0, min(255, int(255 * (life / max_life))))
+            color = QColor(str(p["color"]))
+            color.setAlpha(alpha)
+            painter.setBrush(color)
+            x = float(p["x"])
+            y = float(p["y"])
+            r = float(p["size"])
+            kind = str(p["kind"])
+            if kind == "star":
+                inner = r * 0.36
+                poly = QPolygonF([
+                    QPointF(x, y - r),
+                    QPointF(x + inner, y - inner),
+                    QPointF(x + r, y),
+                    QPointF(x + inner, y + inner),
+                    QPointF(x, y + r),
+                    QPointF(x - inner, y + inner),
+                    QPointF(x - r, y),
+                    QPointF(x - inner, y - inner),
+                ])
+                painter.drawPolygon(poly)
+            elif kind == "heart":
+                u = max(1.5, round(r * 0.42))
+                painter.setPen(Qt.NoPen)
+                for dx, dy in ((-1, -1), (1, -1), (-1.5, 0), (-0.5, 0), (0.5, 0), (1.5, 0), (-0.5, 1), (0.5, 1)):
+                    painter.drawRect(QRectF(x + dx * u, y + dy * u, u, u))
+                painter.setPen(QPen(QColor("#3B2D7A"), 1.0))
+            else:
+                sq = max(2.0, round(r * 0.9))
+                painter.drawRect(QRectF(round(x - sq / 2.0), round(y - sq / 2.0), sq, sq))
+        painter.restore()
 
     # ---- Painting ----
     def paintEvent(self, _event: Any) -> None:
@@ -837,18 +1267,28 @@ class GeminiCatWidget(QWidget):
             painter.translate(anchor_x, anchor_y)
             flip_x = -1.0 if self._flipped else 1.0
             painter.scale(flip_x * self._squish_x, self._squish_y)
-            draw_rect = QRectF(-mr.width() / 2.0, -mr.height(), mr.width(), mr.height())
-            scaled = pm.scaled(
-                QSize(max(1, int(mr.width() * self.devicePixelRatioF())), max(1, int(mr.height() * self.devicePixelRatioF()))),
-                Qt.KeepAspectRatio,
-                Qt.SmoothTransformation,
-            )
-            scaled.setDevicePixelRatio(self.devicePixelRatioF())
+            dpr = self.devicePixelRatioF()
+            tw = max(1, int(mr.width() * dpr))
+            th = max(1, int(mr.height() * dpr))
+            cache_key = (int(pm.cacheKey()), tw, th, round(dpr, 2), self._is_pixel_mascot)
+            if cache_key == self._scaled_pm_cache_key and self._scaled_pm_cache is not None:
+                scaled = self._scaled_pm_cache
+            else:
+                mode = Qt.FastTransformation if self._is_pixel_mascot else Qt.SmoothTransformation
+                scaled = pm.scaled(QSize(tw, th), Qt.KeepAspectRatio, mode)
+                scaled.setDevicePixelRatio(dpr)
+                self._scaled_pm_cache_key = cache_key
+                self._scaled_pm_cache = scaled
+            if self._is_pixel_mascot:
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
             # Center horizontally and align bottom
-            sw = scaled.width() / self.devicePixelRatioF()
-            sh = scaled.height() / self.devicePixelRatioF()
+            sw = scaled.width() / dpr
+            sh = scaled.height() / dpr
             painter.drawPixmap(QPointF(-sw / 2.0, -sh), scaled)
             painter.restore()
+
+        # Celebratory star/heart/pixel particle burst
+        self._draw_particles(painter)
 
         # Thinking sparkle chip
         if time.monotonic() < self._thinking_until and not self.bubble.visible:
@@ -873,10 +1313,25 @@ class GeminiCatWidget(QWidget):
 
     # ---- Pointer Interaction ----
     def enterEvent(self, _event: Any) -> None:
+        self._hover_leave_timer.stop()
         self._hovered = True
         self.update()
 
     def leaveEvent(self, _event: Any) -> None:
+        # Keep ⋯ button alive while cursor crosses the transparent gap toward it
+        self._hover_leave_timer.start(450)
+
+    def _on_hover_leave_timeout(self) -> None:
+        if self.isVisible():
+            s = self._scale()
+            local = QPointF(self.mapFromGlobal(QCursor.pos()))
+            pad = 8.0 * s
+            in_mascot = self._mascot_rect().adjusted(-pad, -pad, pad, pad).contains(local)
+            in_menu = self._menu_btn_rect().adjusted(-pad, -pad, pad, pad).contains(local)
+            if in_mascot or in_menu:
+                self._hovered = True
+                self._hover_leave_timer.start(250)
+                return
         self._hovered = False
         self.update()
 
@@ -888,16 +1343,21 @@ class GeminiCatWidget(QWidget):
         if event.button() != Qt.LeftButton:
             return
 
-        # Menu pill click
-        if self._hovered and self._menu_btn_rect().contains(pos):
+        # Menu pill click (slight extra hit padding for easy clicking)
+        s = self._scale()
+        if self._hovered and self._menu_btn_rect().adjusted(-4 * s, -4 * s, 4 * s, 4 * s).contains(pos):
+            self._hover_leave_timer.stop()
             self.open_settings()
+            return
+
+        self._pressed_on_mascot = self._mascot_rect().contains(pos)
+        self._pressed_on_bubble = self.bubble.visible and self._bubble_rect().contains(pos)
+        if not (self._pressed_on_mascot or self._pressed_on_bubble):
             return
 
         self._press_global = event.globalPosition().toPoint()
         self._press_win_pos = self.pos()
         self._dragging = False
-        self._pressed_on_mascot = self._mascot_rect().contains(pos)
-        self._pressed_on_bubble = self.bubble.visible and self._bubble_rect().contains(pos)
 
         if self._pressed_on_mascot:
             self._squish_target_x = 1.07
@@ -949,33 +1409,34 @@ class GeminiCatWidget(QWidget):
             self._apply_quarter_zone_snap()
         elif was_bubble or was_mascot:
             if was_mascot:
+                now = time.monotonic()
+                self._click_times = [ts for ts in self._click_times if now - ts <= 2.5]
+                self._click_times.append(now)
+                if len(self._click_times) >= 5:
+                    combo = len(self._click_times)
+                    self._click_times.clear()
+                    self.show_party_bubble(combo_count=combo)
+                    return
+                self.spawn_party_particles(3)
                 self.refresh_all_async()
             self._advance_cycle()
 
     def _apply_quarter_zone_snap(self) -> None:
         l, t, r, b, _ = self._target_bounds()
-        bw = max(1, r - l)
-        bh = max(1, b - t)
-        cx = self.x() + self.width() / 2.0
-        cy = self.y() + self.height() / 2.0
-        rx = (cx - l) / bw
-        ry = (cy - t) / bh
-
-        if rx < 0.25:
-            self.cfg["snap_h"] = "left"
-        elif rx > 0.75:
-            self.cfg["snap_h"] = "right"
-        else:
-            self.cfg["snap_h"] = "none"
-            self.cfg["offset_x"] = self.x() - l
-
-        if ry < 0.25:
-            self.cfg["snap_v"] = "top"
-        elif ry > 0.75:
-            self.cfg["snap_v"] = "bottom"
-        else:
-            self.cfg["snap_v"] = "none"
-            self.cfg["offset_y"] = self.y() - t
+        mr = self._mascot_rect()
+        mascot_screen = (
+            self.x() + mr.left(),
+            self.y() + mr.top(),
+            self.x() + mr.right(),
+            self.y() + mr.bottom(),
+        )
+        snap_h, snap_v, free_ox, free_oy = compute_snap_decision(mascot_screen, (l, t, r, b))
+        self.cfg["snap_h"] = snap_h
+        self.cfg["snap_v"] = snap_v
+        if snap_h == "none":
+            self.cfg["offset_x"] = free_ox
+        if snap_v == "none":
+            self.cfg["offset_y"] = free_oy
 
         save_config(self.cfg)
         self._reposition_to_anchor(animate=True)
@@ -986,6 +1447,9 @@ class GeminiCatWidget(QWidget):
         menu.addAction("⏱ 最近一轮消耗", self.show_last_turn_stat)
         menu.addAction("💰 额度 / API 余额", self.show_quota_or_api)
         menu.addAction("💬 随机 Gemini 语录", self.show_random_quote)
+        menu.addAction("🔥 烧额度狂欢！", lambda: self.show_party_bubble(0))
+        is_px = str(self.cfg.get("mascot_preset") or "default") == "pixel_mini"
+        menu.addAction("👾 切换为经典猫娘" if is_px else "👾 切换为像素迷你哈基米", self.toggle_pixel_mascot)
         menu.addSeparator()
         menu.addAction("🔄 立即刷新数据", self.refresh_all_async)
         menu.addAction("📍 重置位置到右下角", self.reset_position)
@@ -1019,23 +1483,35 @@ class GeminiCatWidget(QWidget):
         self._settings_dlg.activateWindow()
 
     def _on_config_changed(self, new_cfg: dict[str, Any]) -> None:
-        old_mascot = self.cfg.get("custom_mascot_path", "")
-        old_scale = self.cfg.get("scale", 1.0)
         self.cfg = new_cfg
         save_config(self.cfg)
         if self._a_follow_exists():
             self._a_follow.setChecked(self.cfg.get("follow_mode", "antigravity") == "antigravity")
-        if new_cfg.get("custom_mascot_path", "") != old_mascot:
+        if hasattr(self, "_a_pixel") and self._a_pixel is not None:
+            self._a_pixel.setChecked(str(self.cfg.get("mascot_preset") or "default") == "pixel_mini")
+        self._sync_zorder_mode(self._tracked_hwnd)
+        new_mascot_key = (
+            str(self.cfg.get("mascot_preset") or "default"),
+            str(self.cfg.get("custom_mascot_path") or "").strip(),
+        )
+        if new_mascot_key != self._loaded_mascot_key:
             self._load_mascot()
-        if abs(float(new_cfg.get("scale", 1.0)) - float(old_scale)) > 0.001:
+        if abs(self._scale() - self._loaded_scale) > 0.001:
             self._apply_window_size()
             self._reposition_to_anchor(animate=False)
+        if not self.cfg.get("bubble_enabled", True) and self.bubble.visible and not self.bubble.cost_bubble_active:
+            self._turn_close_timer.stop()
+            self.bubble.visible = False
         self.update()
 
     def _a_follow_exists(self) -> bool:
         return hasattr(self, "_a_follow") and self._a_follow is not None
 
     def quit_app(self) -> None:
+        self._loc_watcher.detach()
+        if self._owner_attached_hwnd:
+            set_window_owner(int(self.winId()), 0)
+            self._owner_attached_hwnd = 0
         if self._hotkey_filter is not None:
             self._hotkey_filter.unregister()
         if self._server is not None:
@@ -1059,6 +1535,7 @@ def main() -> int:
 
     widget = GeminiCatWidget(start_server=True, register_hotkey=True)
     widget.show()
+    QTimer.singleShot(80, lambda: widget._sync_zorder_mode(widget._tracked_hwnd))
     if "--quiet" not in sys.argv and "--from-sidecar" not in sys.argv:
         QTimer.singleShot(600, widget.show_welcome_bubble)
     return app.exec()

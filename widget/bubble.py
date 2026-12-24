@@ -41,6 +41,9 @@ SHADOW_COLOR = QColor(59, 45, 122, 42)
 BADGE_BG = QColor("#EFE9FF")
 BADGE_TEXT = QColor("#5A42B8")
 COST_COLOR = QColor("#D93B6E")
+PARTY_COLOR = QColor("#C8329B")
+PARTY_BADGE_BG = QColor("#FFE8F5")
+PARTY_BADGE_TEXT = QColor("#B42882")
 HERO_COLOR = QColor("#2D215E")
 SUB_COLOR = QColor("#6C6390")
 TEXT_SHADOW = QColor(139, 114, 224, 38)
@@ -94,12 +97,12 @@ def draw_speech_bubble(
     stroke_w = max(2.2, 2.8 * s)
 
     # Main ellipse leaves room below for trailing tail bubbles
-    tail_space = 26.0 * s
+    tail_space = 22.0 * s
     ell_rect = QRectF(
         bubble_rect.left() + stroke_w,
         bubble_rect.top() + stroke_w,
         bubble_rect.width() - stroke_w * 2,
-        max(56.0, bubble_rect.height() - tail_space - stroke_w),
+        max(68.0, bubble_rect.height() - tail_space - stroke_w),
     )
 
     # Trailing small bubbles point toward mascot head
@@ -109,15 +112,17 @@ def draw_speech_bubble(
     by = ell_rect.bottom()
     direction = -1.0 if mascot_flipped else 1.0
 
-    dot1 = QPointF(cx + direction * ell_rect.width() * 0.24, by + 9.0 * s)
-    dot1_rx, dot1_ry = 8.5 * s, 6.0 * s
-    dot2 = QPointF(cx + direction * ell_rect.width() * 0.36, by + 20.0 * s)
-    dot2_rx, dot2_ry = 5.4 * s, 4.0 * s
+    dot1 = QPointF(cx + direction * ell_rect.width() * 0.24, by + 7.5 * s)
+    dot1_rx, dot1_ry = 8.0 * s, 5.5 * s
+    dot2 = QPointF(cx + direction * ell_rect.width() * 0.36, by + 16.5 * s)
+    dot2_rx, dot2_ry = 5.0 * s, 3.8 * s
+
+    radius = min(ell_rect.height() * 0.36, 38.0 * s)
 
     # Soft shadow
     painter.setPen(Qt.NoPen)
     painter.setBrush(SHADOW_COLOR)
-    painter.drawRoundedRect(ell_rect.translated(2.5 * s, 4.0 * s), ell_rect.height() * 0.44, ell_rect.height() * 0.44)
+    painter.drawRoundedRect(ell_rect.translated(2.5 * s, 4.0 * s), radius, radius)
     painter.drawEllipse(dot1 + QPointF(2.0 * s, 3.0 * s), dot1_rx, dot1_ry)
     painter.drawEllipse(dot2 + QPointF(1.5 * s, 2.5 * s), dot2_rx, dot2_ry)
 
@@ -126,17 +131,15 @@ def draw_speech_bubble(
     painter.setPen(pen)
     painter.setBrush(FILL_COLOR)
 
-    # Subtle rounded superellipse feels extra cute and fits Chinese text cleanly
     body_path = QPainterPath()
-    radius = min(ell_rect.height() * 0.46, 56.0 * s)
     body_path.addRoundedRect(ell_rect, radius, radius)
     painter.drawPath(body_path)
     painter.drawEllipse(dot1, dot1_rx, dot1_ry)
     painter.drawEllipse(dot2, dot2_rx, dot2_ry)
 
     # Text area padding inside bubble
-    pad_x = 18.0 * s
-    pad_y = 12.0 * s
+    pad_x = 16.0 * s
+    pad_y = 9.0 * s
     inner = ell_rect.adjusted(pad_x, pad_y, -pad_x, -pad_y)
 
     if state.mode == "quote":
@@ -147,7 +150,14 @@ def draw_speech_bubble(
     painter.restore()
 
 
-def _draw_badge(painter: QPainter, inner: QRectF, text: str, s: float) -> float:
+def _draw_badge(
+    painter: QPainter,
+    inner: QRectF,
+    text: str,
+    s: float,
+    bg_color: QColor | None = None,
+    text_color: QColor | None = None,
+) -> float:
     if not text:
         return inner.top()
     font = _cute_font(max(9, int(11.0 * s)), bold=True)
@@ -163,12 +173,12 @@ def _draw_badge(painter: QPainter, inner: QRectF, text: str, s: float) -> float:
 
     painter.save()
     painter.setPen(Qt.NoPen)
-    painter.setBrush(BADGE_BG)
+    painter.setBrush(bg_color or BADGE_BG)
     painter.drawRoundedRect(rect, bh / 2.0, bh / 2.0)
-    painter.setPen(BADGE_TEXT)
+    painter.setPen(text_color or BADGE_TEXT)
     painter.drawText(rect, Qt.AlignCenter, text)
     painter.restore()
-    return by + bh + 5.0 * s
+    return by + bh + 3.0 * s
 
 
 def _draw_quote_content(painter: QPainter, inner: QRectF, state: BubbleState, s: float) -> None:
@@ -181,9 +191,17 @@ def _draw_quote_content(painter: QPainter, inner: QRectF, state: BubbleState, s:
         px = max(11, int(13.0 * s))
     else:
         px = max(12, int(14.5 * s))
+    flags = int(Qt.AlignHCenter | Qt.TextWordWrap)
     font = _cute_font(px, bold=False)
+    while px > 9:
+        font = _cute_font(px, bold=False)
+        needed_h = QFontMetricsF(font).boundingRect(text_rect.toRect(), flags, state.quote_text).height()
+        if needed_h <= text_rect.height():
+            break
+        px -= 1
     painter.setFont(font)
-    _draw_soft_text(painter, text_rect, int(Qt.AlignCenter | Qt.TextWordWrap), state.quote_text, HERO_COLOR, s)
+    draw_flags = int((Qt.AlignVCenter if needed_h <= text_rect.height() else Qt.AlignTop) | Qt.AlignHCenter | Qt.TextWordWrap)
+    _draw_soft_text(painter, text_rect, draw_flags, state.quote_text, HERO_COLOR, s)
 
 
 def _draw_stat_content(painter: QPainter, inner: QRectF, state: BubbleState, s: float) -> None:
@@ -197,42 +215,64 @@ def _draw_stat_content(painter: QPainter, inner: QRectF, state: BubbleState, s: 
 
     cur_top = inner.top()
     if state.badge:
-        cur_top = _draw_badge(painter, inner, state.badge, s)
+        if state.mode == "party":
+            cur_top = _draw_badge(painter, inner, state.badge, s, PARTY_BADGE_BG, PARTY_BADGE_TEXT)
+        else:
+            cur_top = _draw_badge(painter, inner, state.badge, s)
 
-    avail = QRectF(inner.left(), cur_top, inner.width(), max(20.0, inner.bottom() - cur_top))
+    avail = QRectF(inner.left(), cur_top, inner.width(), max(24.0, inner.bottom() - cur_top))
     y1 = avail.top()
-    h_label = avail.height() * 0.25
-    h_hero = avail.height() * 0.42
-    h_hint = avail.height() * 0.33
 
-    # Line 1: label
-    f_label = _cute_font(max(9, int(11.5 * s)), bold=(state.mode == "turn_cost"))
+    # Line 1: label measured dynamically
+    f_label = _cute_font(max(9, int(11.0 * s)), bold=(state.mode == "turn_cost"))
+    fm_label = QFontMetricsF(f_label)
+    h_label = max(14.0 * s, fm_label.height() + 1.0 * s)
     painter.setFont(f_label)
     painter.setPen(SUB_COLOR)
     painter.drawText(QRectF(avail.left(), y1, avail.width(), h_label), Qt.AlignCenter, state.label)
 
-    # Line 2: hero value (auto shrink slightly if wide)
-    hero_px = max(13, int((18.0 if len(hero_text) <= 13 else 14.5) * s))
+    # Line 2: hero value (shrink if wider than bubble inner width)
+    hero_px = max(12, int((18.0 if len(hero_text) <= 13 else 15.0) * s))
+    min_hero_px = max(11, int(12.0 * s))
     f_hero = _cute_font(hero_px, bold=True)
+    fm_hero = QFontMetricsF(f_hero)
+    while hero_px > min_hero_px and fm_hero.horizontalAdvance(hero_text) > avail.width():
+        hero_px -= 1
+        f_hero = _cute_font(hero_px, bold=True)
+        fm_hero = QFontMetricsF(f_hero)
+    h_hero = max(21.0 * s, fm_hero.height() + 2.0 * s)
     painter.setFont(f_hero)
+    hero_color = (
+        PARTY_COLOR
+        if state.mode == "party"
+        else COST_COLOR
+        if state.mode == "turn_cost"
+        else HERO_COLOR
+    )
     _draw_soft_text(
         painter,
         QRectF(avail.left(), y1 + h_label, avail.width(), h_hero),
         int(Qt.AlignCenter),
         hero_text,
-        COST_COLOR if state.mode == "turn_cost" else HERO_COLOR,
+        hero_color,
         s,
     )
 
-    # Line 3: hint / reaction (wrapped)
-    f_hint = _cute_font(max(8, int(10.5 * s)), bold=False)
+    # Line 3: hint / reaction gets all remaining height and shrinks to fit without clipping
+    y_hint = y1 + h_label + h_hero + 1.0 * s
+    hint_rect = QRectF(avail.left(), y_hint, avail.width(), max(18.0 * s, avail.bottom() - y_hint))
+    hint_px = max(9, int(10.5 * s))
+    hint_flags = int(Qt.AlignHCenter | Qt.TextWordWrap)
+    f_hint = _cute_font(hint_px, bold=False)
+    needed_h = QFontMetricsF(f_hint).boundingRect(hint_rect.toRect(), hint_flags, state.hint).height()
+    while hint_px > 8 and needed_h > hint_rect.height():
+        hint_px -= 1
+        f_hint = _cute_font(hint_px, bold=False)
+        needed_h = QFontMetricsF(f_hint).boundingRect(hint_rect.toRect(), hint_flags, state.hint).height()
     painter.setFont(f_hint)
     painter.setPen(SUB_COLOR)
-    painter.drawText(
-        QRectF(avail.left(), y1 + h_label + h_hero, avail.width(), h_hint),
-        int(Qt.AlignCenter | Qt.TextWordWrap),
-        state.hint,
-    )
+    draw_hint_flags = int((Qt.AlignVCenter if needed_h <= hint_rect.height() else Qt.AlignTop) | Qt.AlignHCenter | Qt.TextWordWrap)
+    painter.drawText(hint_rect, draw_hint_flags, state.hint)
 
 
 def draw_thinking_chip(painter: QPainter, anchor_rect: QRectF, text: str, phase: float, scale: float = 1.0) -> None:

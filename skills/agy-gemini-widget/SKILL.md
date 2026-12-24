@@ -18,6 +18,8 @@ On Windows PowerShell:
 - Toggle visibility: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/toggle`
 - Refresh data now: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/refresh`
 - Pop a random Gemini persona quote: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/quote`
+- Trigger Quota Burn Party mode (sparkles + burn tier bubble): `Invoke-RestMethod -Method Post http://127.0.0.1:19487/party`
+- Switch mascot skin (`"pixel_mini"` | `"default"` | `"custom"`, omit body to toggle pixel mini): `Invoke-RestMethod -Method Post -ContentType 'application/json' -Body '{"preset":"pixel_mini"}' http://127.0.0.1:19487/mascot`
 - Stop widget: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/quit`
 
 If the widget is not running yet, launch it with:

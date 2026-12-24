@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -142,6 +143,8 @@ def _fmt_tok(n: int) -> str:
 
 
 class SettingsDialog(QDialog):
+    _api_test_done = Signal(dict)
+
     def __init__(
         self,
         cfg: dict[str, Any],
@@ -188,6 +191,7 @@ class SettingsDialog(QDialog):
         footer.addWidget(close_btn)
         root.addLayout(footer)
 
+        self._api_test_done.connect(self._on_api_test_done)
         self.refresh_ledger_views()
 
     def _emit_save(self) -> None:
@@ -335,6 +339,24 @@ class SettingsDialog(QDialog):
                 self.api_status_lbl.setText("未启用")
             else:
                 self.api_status_lbl.setText(ast.get("error", "未查询"))
+        self.sync_mascot_controls()
+
+    def sync_mascot_controls(self) -> None:
+        if hasattr(self, "cmb_mascot_preset"):
+            preset = str(self.cfg.get("mascot_preset") or "default")
+            idx = self.cmb_mascot_preset.findData(preset)
+            if idx >= 0 and self.cmb_mascot_preset.currentIndex() != idx:
+                self.cmb_mascot_preset.blockSignals(True)
+                self.cmb_mascot_preset.setCurrentIndex(idx)
+                self.cmb_mascot_preset.blockSignals(False)
+        if hasattr(self, "mascot_path_lbl"):
+            preset = str(self.cfg.get("mascot_preset") or "default")
+            if preset == "pixel_mini":
+                self.mascot_path_lbl.setText("当前使用内置：像素迷你哈基米（动态眨眼像素风）")
+            elif preset == "custom" and self.cfg.get("custom_mascot_path"):
+                self.mascot_path_lbl.setText(str(self.cfg.get("custom_mascot_path")))
+            else:
+                self.mascot_path_lbl.setText("当前使用默认：Gemini 哈基米猫娘")
 
     def _export_ledger(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "导出账本 JSON", "agy-ledger.json", "JSON (*.json)")
@@ -373,8 +395,8 @@ class SettingsDialog(QDialog):
         fbox = QGroupBox("窗口跟随与位置")
         fform = QFormLayout(fbox)
         self.cmb_follow = QComboBox()
-        self.cmb_follow.addItem("跟随 Antigravity 窗口（切走或最小化自动隐藏）", "antigravity")
-        self.cmb_follow.addItem("独立桌面常驻模式（切到其他软件也显示）", "desktop")
+        self.cmb_follow.addItem("跟随 Antigravity 窗口（贴合 AGY 层级，不挡其他软件）", "antigravity")
+        self.cmb_follow.addItem("独立桌面常驻模式（始终置顶，跨软件可见）", "desktop")
         cur_mode = self.cfg.get("follow_mode", "antigravity")
         idx = self.cmb_follow.findData(cur_mode)
         self.cmb_follow.setCurrentIndex(max(0, idx))
@@ -387,11 +409,23 @@ class SettingsDialog(QDialog):
         fform.addRow("", btn_reset_pos)
         lay.addWidget(fbox)
 
-        mbox = QGroupBox("自定义猫娘角色图片 / GIF")
+        mbox = QGroupBox("角色皮肤 / 自定义图片 / GIF")
         mlay = QVBoxLayout(mbox)
-        self.mascot_path_lbl = QLabel(self.cfg.get("custom_mascot_path") or "当前使用默认：Gemini 哈基米猫娘")
+        pform = QFormLayout()
+        self.cmb_mascot_preset = QComboBox()
+        self.cmb_mascot_preset.addItem("经典星芒猫娘（默认立绘）", "default")
+        self.cmb_mascot_preset.addItem("像素迷你哈基米（动态像素风）", "pixel_mini")
+        self.cmb_mascot_preset.addItem("自定义图片 / GIF", "custom")
+        cur_preset = str(self.cfg.get("mascot_preset") or ("custom" if self.cfg.get("custom_mascot_path") else "default"))
+        self.cmb_mascot_preset.setCurrentIndex(max(0, self.cmb_mascot_preset.findData(cur_preset)))
+        self.cmb_mascot_preset.currentIndexChanged.connect(self._on_mascot_preset_changed)
+        pform.addRow("角色预设:", self.cmb_mascot_preset)
+        mlay.addLayout(pform)
+
+        self.mascot_path_lbl = QLabel("")
         self.mascot_path_lbl.setWordWrap(True)
         mlay.addWidget(self.mascot_path_lbl)
+        self.sync_mascot_controls()
         mrow = QHBoxLayout()
         btn_pick = QPushButton("选择 PNG / GIF")
         btn_pick.clicked.connect(self._pick_mascot)
@@ -417,17 +451,25 @@ class SettingsDialog(QDialog):
         self.cfg["follow_mode"] = self.cmb_follow.currentData()
         self._emit_save()
 
+    def _on_mascot_preset_changed(self) -> None:
+        preset = str(self.cmb_mascot_preset.currentData() or "default")
+        self.cfg["mascot_preset"] = preset
+        self.sync_mascot_controls()
+        self._emit_save()
+
     def _pick_mascot(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "选择角色图片", "", "Images (*.png *.gif *.webp *.jpg)")
         if not path:
             return
         self.cfg["custom_mascot_path"] = path
-        self.mascot_path_lbl.setText(path)
+        self.cfg["mascot_preset"] = "custom"
+        self.sync_mascot_controls()
         self._emit_save()
 
     def _reset_mascot(self) -> None:
         self.cfg["custom_mascot_path"] = ""
-        self.mascot_path_lbl.setText("当前使用默认：Gemini 哈基米猫娘")
+        self.cfg["mascot_preset"] = "default"
+        self.sync_mascot_controls()
         self._emit_save()
 
     # ---- Tab 3: Bubble & Quotes ----
@@ -593,9 +635,9 @@ class SettingsDialog(QDialog):
         self.api_status_lbl = QLabel("未启用")
         f_api.addRow("当前余额:", self.api_status_lbl)
 
-        btn_test = QPushButton("测试并刷新余额")
-        btn_test.clicked.connect(self._test_api_balance)
-        f_api.addRow("", btn_test)
+        self.btn_test_api = QPushButton("测试并刷新余额")
+        self.btn_test_api.clicked.connect(self._test_api_balance)
+        f_api.addRow("", self.btn_test_api)
         lay.addWidget(g_api)
 
         lay.addStretch()
@@ -613,7 +655,18 @@ class SettingsDialog(QDialog):
 
     def _test_api_balance(self) -> None:
         self._save_api_cfg()
-        res = fetch_api_balance(self.cfg["api_provider"], use_cache=False)
+        provider_cfg = dict(self.cfg["api_provider"])
+        self.btn_test_api.setEnabled(False)
+        self.api_status_lbl.setText("查询中...")
+
+        def _worker() -> None:
+            res = fetch_api_balance(provider_cfg, use_cache=False)
+            self._api_test_done.emit(res)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_api_test_done(self, res: dict[str, Any]) -> None:
+        self.btn_test_api.setEnabled(True)
         if res.get("ok"):
             self.api_status_lbl.setText(f"✅ {res['balance']:.2f} {res['currency']}（今日下降 {res['today_drop']:.2f}）")
             self.on_refresh_all()

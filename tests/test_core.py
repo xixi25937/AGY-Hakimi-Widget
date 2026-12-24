@@ -44,6 +44,27 @@ class TestAssets(unittest.TestCase):
         self.assertEqual(img.mode, "RGBA")
         self.assertEqual(img.getpixel((0, 0))[3], 0)
 
+    def test_pixel_hakimi_png_and_gif(self) -> None:
+        png_path = ROOT / "assets" / "pixel-hakimi.png"
+        gif_path = ROOT / "assets" / "pixel-hakimi.gif"
+        self.assertTrue(png_path.is_file(), "pixel-hakimi.png missing")
+        self.assertTrue(gif_path.is_file(), "pixel-hakimi.gif missing")
+
+        with Image.open(png_path) as raw_png:
+            png = raw_png.convert("RGBA")
+            self.assertEqual(png.size, (256, 256))
+            for cx, cy in ((0, 0), (255, 0), (0, 255), (255, 255)):
+                self.assertEqual(png.getpixel((cx, cy))[3], 0, f"png corner {(cx, cy)} not transparent")
+            self.assertEqual(png.getpixel((128, 128))[3], 255)
+
+        with Image.open(gif_path) as gif:
+            self.assertEqual(gif.size, (256, 256))
+            self.assertGreaterEqual(getattr(gif, "n_frames", 1), 4)
+            for i in range(gif.n_frames):
+                gif.seek(i)
+                frame = gif.convert("RGBA")
+                self.assertEqual(frame.getpixel((0, 0))[3], 0, f"gif frame {i} corner not transparent")
+
 
 class TestQuotes(unittest.TestCase):
     def test_total_quote_count_and_category_filter(self) -> None:
@@ -68,6 +89,17 @@ class TestQuotes(unittest.TestCase):
         self.assertTrue(quotes.pick_turn_reaction(10_000, 0.85, "gemini-4-neon-high"))
         self.assertTrue(quotes.pick_turn_reaction(2_000, 0.0, "gemini-4-hydrogen"))
 
+    def test_burn_tiers_and_party_quote(self) -> None:
+        t0 = quotes.get_burn_tier(0)
+        t1 = quotes.get_burn_tier(100_000)
+        t2 = quotes.get_burn_tier(500_000)
+        t3 = quotes.get_burn_tier(1_500_000)
+        t4 = quotes.get_burn_tier(5_000_000)
+        self.assertEqual(len({t0[0], t1[0], t2[0], t3[0], t4[0]}), 5)
+        self.assertTrue(quotes.pick_party_quote(100_000))
+        combo_msg = quotes.pick_party_quote(100_000, combo_count=5)
+        self.assertTrue(combo_msg)
+
 
 class TestSounds(unittest.TestCase):
     def test_wav_headers_and_volume_scaling(self) -> None:
@@ -88,6 +120,29 @@ class TestSounds(unittest.TestCase):
         with wave.open(io.BytesIO(zero), "rb") as wf:
             frames = wf.readframes(wf.getnframes())
             self.assertTrue(all(b == 0 for b in frames))
+
+    def test_scaled_cache(self) -> None:
+        player = sounds.SoundPlayer()
+        with mock.patch.object(sounds, "winsound", None):
+            # Populate cache directly via helper + verify clear_cache resets both
+            player._raw_cache["k"] = b"raw"
+            player._scaled_cache[("k", 50)] = b"scaled"
+            player.clear_cache()
+            self.assertEqual(player._raw_cache, {})
+            self.assertEqual(player._scaled_cache, {})
+
+        if sounds.winsound is not None:
+            player = sounds.SoundPlayer()
+            with (
+                mock.patch.object(sounds, "scale_wav_bytes", wraps=sounds.scale_wav_bytes) as spy_scale,
+                mock.patch.object(sounds.winsound, "PlaySound"),
+            ):
+                self.assertTrue(player.play("turn_done", volume=0.5, enabled=True))
+                player._last_play_ts = 0.0
+                self.assertTrue(player.play("turn_done", volume=0.5, enabled=True))
+                self.assertEqual(spy_scale.call_count, 1)
+                player.clear_cache()
+                self.assertEqual(player._scaled_cache, {})
 
 
 class TestLedger(unittest.TestCase):
@@ -170,6 +225,74 @@ class TestLedger(unittest.TestCase):
         self.assertEqual(ledger.extract_json_dot_path(sample, "data.credits.0.bal"), 42.5)
         self.assertIsNone(ledger.extract_json_dot_path(sample, "data.missing"))
 
+    def test_pending_turn_accumulates_across_post_invocation_and_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            tp = td / "transcript.jsonl"
+            today = ledger.local_today_str()
+            step1 = json.dumps({
+                "step_index": 1,
+                "source": "MODEL",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 1000,
+                "cache_read_tokens": 500,
+                "output_tokens": 200,
+                "created_at": f"{today}T02:00:00Z",
+            })
+            step2 = json.dumps({
+                "step_index": 2,
+                "source": "MODEL",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 400,
+                "cache_read_tokens": 100,
+                "output_tokens": 100,
+                "created_at": f"{today}T02:00:05Z",
+            })
+            tp.write_text(step1 + "\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(ledger, "LEDGER_PATH", td / "ledger.json"),
+                mock.patch.object(ledger, "CURSORS_PATH", td / "cursors.json"),
+                mock.patch.object(ledger, "LEDGER_LOCK_PATH", td / ".ledger.lock"),
+                mock.patch.object(ledger, "ensure_data_dir", lambda: td),
+            ):
+                # PostInvocation ingests step 1 without closing the turn
+                r_mid = ledger.ingest_transcript_delta(tp, conversation_id="conv-p", record_turn=False)
+                self.assertEqual(r_mid["added_steps"], 1)
+                self.assertIsNone(r_mid["turn"])
+                self.assertEqual(r_mid["ledger"]["today"]["turns"], 0)
+                self.assertIn("conv-p", r_mid["ledger"]["pending_turns"])
+
+                # Stop with 0 new steps still emits full turn summary from pending_turns
+                r_stop0 = ledger.ingest_transcript_delta(tp, conversation_id="conv-p", record_turn=True)
+                self.assertEqual(r_stop0["added_steps"], 0)
+                self.assertIsNotNone(r_stop0["turn"])
+                self.assertEqual(r_stop0["turn"]["total_tokens"], 1700)
+                self.assertEqual(r_stop0["turn"]["steps"], 1)
+                self.assertEqual(r_stop0["ledger"]["today"]["turns"], 1)
+                self.assertEqual(r_stop0["ledger"]["today"]["total_tokens"], 1700)
+                self.assertNotIn("conv-p", r_stop0["ledger"]["pending_turns"])
+
+                # Second turn: PostInvocation gets step 2, then Stop gets step 3
+                step3 = json.dumps({
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 300,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 50,
+                    "created_at": f"{today}T02:01:05Z",
+                })
+                tp.write_text("\n".join([step1, step2]) + "\n", encoding="utf-8")
+                ledger.ingest_transcript_delta(tp, conversation_id="conv-p", record_turn=False)
+                tp.write_text("\n".join([step1, step2, step3]) + "\n", encoding="utf-8")
+                r_stop1 = ledger.ingest_transcript_delta(tp, conversation_id="conv-p", record_turn=True)
+                self.assertEqual(r_stop1["added_steps"], 1)
+                self.assertEqual(r_stop1["turn"]["total_tokens"], 950)
+                self.assertEqual(r_stop1["turn"]["steps"], 2)
+                self.assertEqual(r_stop1["ledger"]["today"]["turns"], 2)
+                self.assertEqual(r_stop1["ledger"]["today"]["total_tokens"], 2650)
+
 
 class TestHookBridge(unittest.TestCase):
     def test_hook_bridge_contract(self) -> None:
@@ -192,6 +315,17 @@ class TestDpiAndClamping(unittest.TestCase):
         self.assertEqual(win_follow.physical_rect_to_logical((0, 0, 1920, 1080), 1.0), (0, 0, 1920, 1080))
         self.assertEqual(win_follow.physical_rect_to_logical((100, 200, 500, 600), 0.0), (100, 200, 500, 600))
 
+    def test_zorder_action_computation(self) -> None:
+        ov = 900
+        # Already between host and visible window (Gemini=200) -> noop
+        self.assertEqual(win_follow.compute_zorder_action([(101, False, False), (ov, True, False), (200, True, False)], ov), ("noop", 0))
+        # Behind host with only hidden IME + topmost above host -> hwnd_top
+        self.assertEqual(win_follow.compute_zorder_action([(101, False, False), (102, True, True)], ov), ("hwnd_top", 0))
+        # Behind host with visible Gemini above host -> insert directly below Gemini
+        self.assertEqual(win_follow.compute_zorder_action([(101, False, False), (200, True, False)], ov), ("insert_after", 200))
+        # Accidentally above visible Gemini -> tuck back below Gemini (still above host)
+        self.assertEqual(win_follow.compute_zorder_action([(200, True, False), (ov, True, False)], ov), ("insert_after", 200))
+
 
 class TestHeadlessGUI(unittest.TestCase):
     def test_widget_and_settings_offscreen(self) -> None:
@@ -200,18 +334,54 @@ class TestHeadlessGUI(unittest.TestCase):
         code = (
             "import sys; sys.path.insert(0, r'" + str(ROOT) + "'); "
             "from PySide6.QtWidgets import QApplication; "
-            "from widget.main import GeminiCatWidget, should_show_in_follow_mode; "
-            "assert should_show_in_follow_mode(True, False, False, False, False, False, False) is False; "
+            "from widget.main import GeminiCatWidget, should_show_in_follow_mode, compute_snap_decision; "
+            "assert should_show_in_follow_mode(True, False, False, False, False, False, False) is True; "
             "assert should_show_in_follow_mode(True, False, True, False, False, False, False) is True; "
             "assert should_show_in_follow_mode(True, False, False, True, False, False, False) is True; "
-            "assert should_show_in_follow_mode(True, True, True, False, False, False, False) is False; "
+            "assert should_show_in_follow_mode(True, True, False, False, False, False, False) is False; "
+            "assert should_show_in_follow_mode(False, False, False, False, False, False, False) is False; "
             "assert should_show_in_follow_mode(False, False, False, False, False, False, True) is True; "
+            "assert compute_snap_decision((30, 600, 178, 748), (0, 0, 1000, 800))[:2] == ('left', 'bottom'); "
+            "assert compute_snap_decision((820, 40, 968, 188), (0, 0, 1000, 800))[:2] == ('right', 'top'); "
+            "assert compute_snap_decision((400, 350, 548, 498), (0, 0, 1000, 800))[:2] == ('none', 'none'); "
             "app = QApplication([]); "
+            "import widget.main as wm; "
+            "wm.save_config = lambda _c: None; "
             "w = GeminiCatWidget(start_server=False, register_hotkey=False); "
+            "w.cfg['snap_h'] = 'left'; w._flipped = True; "
+            "lp = w._compute_anchor_pos((20, 10, 700, 500)); "
+            "assert abs((lp.x() + w._mascot_rect().left()) - 28) <= 2, f'left align off: {lp} {w._mascot_rect()}'; "
+            "w.cfg['snap_h'] = 'right'; w._flipped = False; "
+            "rp = w._compute_anchor_pos((20, 10, 700, 500)); "
+            "assert abs((rp.x() + w._mascot_rect().right()) - 692) <= 2, f'right align off: {rp} {w._mascot_rect()}'; "
             "w.show_today_stat(animate_roll=False); "
             "w.show_random_quote(); "
             "assert w.bubble.badge == '', f'unexpected badge: {w.bubble.badge}'; "
             "w.show_turn_end_bubble({'total_tokens': 5000, 'input_tokens': 4000, 'cache_read_tokens': 1000, 'est_usd': 0.01, 'model': 'gemini-4-neon-high'}); "
+            "w.show_welcome_bubble('hi'); "
+            "assert w._turn_close_timer.isActive(); "
+            "w.show_today_stat(animate_roll=False); "
+            "assert not w._turn_close_timer.isActive(), 'timer was not cancelled by show_today_stat'; "
+            "w.set_mascot_preset('pixel_mini'); "
+            "assert w._is_pixel_mascot is True and w._mascot_movie is not None; "
+            "w.set_mascot_preset('default'); "
+            "assert w._is_pixel_mascot is False; "
+            "w.show_party_bubble(combo_count=5); "
+            "assert w.bubble.mode == 'party' and len(w._particles) > 0; "
+            "w.enterEvent(None); "
+            "assert w._hovered is True; "
+            "w.leaveEvent(None); "
+            "assert w._hovered is True and w._hover_leave_timer.isActive(); "
+            "w._status['last_turn'] = {'total_tokens': 3120000, 'input_tokens': 3000000, 'cache_read_tokens': 120000, 'est_usd': 1.24, 'model': 'gemini-helium-xhigh'}; "
+            "w.show_last_turn_stat(); "
+            "assert w.grab().size() == w.size(); "
+            "import tempfile; from pathlib import Path; "
+            "td = tempfile.TemporaryDirectory(); "
+            "sc = Path(td.name) / 'miniforge3' / 'Scripts'; sc.mkdir(parents=True); "
+            "fake_py = sc.parent / ('pythonw.exe' if sys.platform == 'win32' else 'python3'); fake_py.write_bytes(b''); "
+            "cands = wm._iter_python_candidates(env_path=str(sc), prefer_windowless=True); "
+            "assert fake_py.resolve() in [c.resolve() for c in cands], f'missing candidate: {cands}'; "
+            "td.cleanup(); "
             "pt = w._compute_anchor_pos((25, 5, 811, 9999)); "
             "from PySide6.QtGui import QGuiApplication; g = QGuiApplication.primaryScreen().availableGeometry(); "
             "assert g.left() <= pt.x() <= g.right() and g.top() <= pt.y() + w.height() - 1 <= g.bottom(), f'out of screen: {pt} vs {g}'; "

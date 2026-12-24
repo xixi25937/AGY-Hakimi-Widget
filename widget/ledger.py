@@ -6,16 +6,19 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .paths import (
     BRAIN_ROOTS,
     CURSORS_PATH,
+    LEDGER_LOCK_PATH,
     LEDGER_PATH,
     ensure_data_dir,
     read_json,
@@ -41,6 +44,63 @@ DEFAULT_PRICING = (1.00, 0.10, 4.00)
 
 _BALANCE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 BALANCE_CACHE_TTL = 25.0
+_INPROC_LOCK = threading.Lock()
+_SCAN_STAT_CACHE: dict[str, tuple[int, int]] = {}
+
+
+@contextmanager
+def _ledger_lock(timeout_sec: float = 1.5) -> Iterator[None]:
+    """Best-effort in-process + cross-process lock (fails open on timeout so hooks never hang)."""
+    deadline = time.monotonic() + timeout_sec
+    inproc_acquired = _INPROC_LOCK.acquire(timeout=timeout_sec)
+    fh = None
+    file_locked = False
+    try:
+        if inproc_acquired:
+            try:
+                ensure_data_dir()
+                fh = LEDGER_LOCK_PATH.open("a+b")
+                while True:
+                    try:
+                        fh.seek(0)
+                        if os.name == "nt":
+                            import msvcrt
+
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        file_locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.015)
+            except Exception:
+                pass
+        yield
+    finally:
+        if file_locked and fh is not None:
+            try:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        if inproc_acquired:
+            _INPROC_LOCK.release()
 
 
 def local_today_str() -> str:
@@ -106,12 +166,14 @@ def load_ledger() -> dict[str, Any]:
             "today": _empty_day(today),
             "history": [],
             "recent_turns": [],
+            "pending_turns": {},
             "api_balance_ledger": {},
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         }
     raw.setdefault("today", _empty_day(today))
     raw.setdefault("history", [])
     raw.setdefault("recent_turns", [])
+    raw.setdefault("pending_turns", {})
     raw.setdefault("api_balance_ledger", {})
     rollover_ledger(raw, today)
     return raw
@@ -142,6 +204,7 @@ def rollover_ledger(ledger: dict[str, Any], current_date: str | None = None) -> 
         ledger["history"] = [h for h in ledger["history"] if h.get("date") != today]
     else:
         ledger["today"] = _empty_day(today)
+    ledger["pending_turns"] = {}
     return True
 
 
@@ -169,10 +232,7 @@ def _add_to_day(day: dict[str, Any], model: str, inp: int, cache: int, out: int,
 
 def _record_day_bucket(ledger: dict[str, Any], day_str: str, model: str, inp: int, cache: int, out: int, cost: float) -> None:
     today_str = local_today_str()
-    if day_str == today_str:
-        _add_to_day(ledger["today"], model, inp, cache, out, cost)
-        return
-    if day_str > today_str:
+    if day_str >= today_str:
         _add_to_day(ledger["today"], model, inp, cache, out, cost)
         return
     # Earlier day -> merge into history
@@ -213,95 +273,146 @@ def ingest_transcript_delta(
     conv_id = conversation_id or _derive_conv_id(tp)
     root_id = root_conversation_id or conv_id
 
-    cursors = read_json(CURSORS_PATH, {})
-    if not isinstance(cursors, dict):
-        cursors = {}
-    last_step = int(cursors.get(conv_id, -1))
+    with _ledger_lock():
+        cursors = read_json(CURSORS_PATH, {})
+        if not isinstance(cursors, dict):
+            cursors = {}
+        last_step = int(cursors.get(conv_id, -1))
 
-    ledger = load_ledger()
-    added_steps = 0
-    new_max_step = last_step
-    turn_inp = 0
-    turn_cache = 0
-    turn_out = 0
-    turn_cost = 0.0
-    turn_model = ""
-    turn_ts = ""
-    today_str = local_today_str()
+        ledger = load_ledger()
+        added_steps = 0
+        new_max_step = last_step
+        turn_inp = 0
+        turn_cache = 0
+        turn_out = 0
+        turn_cost = 0.0
+        turn_steps = 0
+        turn_model = ""
+        turn_ts = ""
+        today_str = local_today_str()
 
-    try:
-        with tp.open("r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                if rec.get("source") != "MODEL":
-                    continue
-                step_idx = rec.get("step_index")
-                if not isinstance(step_idx, int) or step_idx <= last_step:
-                    continue
-                if "input_tokens" not in rec and "output_tokens" not in rec:
-                    continue
+        try:
+            with tp.open("r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if rec.get("source") != "MODEL":
+                        continue
+                    step_idx = rec.get("step_index")
+                    if not isinstance(step_idx, int) or step_idx <= last_step:
+                        continue
+                    if "input_tokens" not in rec and "output_tokens" not in rec:
+                        continue
 
-                inp = int(rec.get("input_tokens") or 0)
-                cache = int(rec.get("cache_read_tokens") or 0)
-                out = int(rec.get("output_tokens") or 0)
-                if inp == 0 and out == 0 and cache == 0:
+                    inp = int(rec.get("input_tokens") or 0)
+                    cache = int(rec.get("cache_read_tokens") or 0)
+                    out = int(rec.get("output_tokens") or 0)
+                    if inp == 0 and out == 0 and cache == 0:
+                        if step_idx > new_max_step:
+                            new_max_step = step_idx
+                        continue
+
+                    model = str(rec.get("model") or "unknown")
+                    cost = estimate_cost_usd(model, inp, cache, out)
+                    day_str = parse_iso_local_date(rec.get("created_at"))
+                    _record_day_bucket(ledger, day_str, model, inp, cache, out, cost)
+
+                    added_steps += 1
                     if step_idx > new_max_step:
                         new_max_step = step_idx
-                    continue
 
-                model = str(rec.get("model") or "unknown")
-                cost = estimate_cost_usd(model, inp, cache, out)
-                day_str = parse_iso_local_date(rec.get("created_at"))
-                _record_day_bucket(ledger, day_str, model, inp, cache, out, cost)
+                    if day_str == today_str:
+                        turn_inp += inp
+                        turn_cache += cache
+                        turn_out += out
+                        turn_cost += cost
+                        turn_steps += 1
+                        turn_model = model
+                        turn_ts = str(rec.get("created_at") or datetime.now().isoformat(timespec="seconds"))
+        except Exception:
+            return {"added_steps": 0, "turn": None, "ledger": ledger}
 
-                added_steps += 1
-                if step_idx > new_max_step:
-                    new_max_step = step_idx
+        turn_summary: dict[str, Any] | None = None
+        if new_max_step > last_step or added_steps > 0:
+            cursors[conv_id] = new_max_step
+            write_json_atomic(CURSORS_PATH, cursors)
 
-                if day_str == today_str:
-                    turn_inp += inp
-                    turn_cache += cache
-                    turn_out += out
-                    turn_cost += cost
-                    turn_model = model
-                    turn_ts = str(rec.get("created_at") or datetime.now().isoformat(timespec="seconds"))
-    except Exception:
-        return {"added_steps": 0, "turn": None, "ledger": ledger}
+        pending_turns = ledger.setdefault("pending_turns", {})
+        ledger_dirty = added_steps > 0
 
-    turn_summary: dict[str, Any] | None = None
-    if new_max_step > last_step or added_steps > 0:
-        cursors[conv_id] = new_max_step
-        write_json_atomic(CURSORS_PATH, cursors)
+        if not record_turn:
+            if turn_steps > 0:
+                prev = pending_turns.get(conv_id)
+                if isinstance(prev, dict) and prev.get("date") == today_str:
+                    pending_turns[conv_id] = {
+                        "date": today_str,
+                        "model": turn_model or prev.get("model", "unknown"),
+                        "input_tokens": int(prev.get("input_tokens", 0)) + turn_inp,
+                        "cache_read_tokens": int(prev.get("cache_read_tokens", 0)) + turn_cache,
+                        "output_tokens": int(prev.get("output_tokens", 0)) + turn_out,
+                        "est_usd": round(float(prev.get("est_usd", 0.0)) + turn_cost, 8),
+                        "steps": int(prev.get("steps", 0)) + turn_steps,
+                        "ts": turn_ts or prev.get("ts", ""),
+                    }
+                else:
+                    pending_turns[conv_id] = {
+                        "date": today_str,
+                        "model": turn_model or "unknown",
+                        "input_tokens": turn_inp,
+                        "cache_read_tokens": turn_cache,
+                        "output_tokens": turn_out,
+                        "est_usd": round(turn_cost, 8),
+                        "steps": turn_steps,
+                        "ts": turn_ts or datetime.now().isoformat(timespec="seconds"),
+                    }
+                if len(pending_turns) > 50:
+                    for old_key in list(pending_turns.keys())[:-50]:
+                        pending_turns.pop(old_key, None)
+                ledger_dirty = True
+        else:
+            prev = pending_turns.pop(conv_id, None)
+            if isinstance(prev, dict):
+                ledger_dirty = True
+                if prev.get("date") == today_str:
+                    turn_inp += int(prev.get("input_tokens", 0))
+                    turn_cache += int(prev.get("cache_read_tokens", 0))
+                    turn_out += int(prev.get("output_tokens", 0))
+                    turn_cost += float(prev.get("est_usd", 0.0))
+                    turn_steps += int(prev.get("steps", 0))
+                    if not turn_model:
+                        turn_model = str(prev.get("model") or "unknown")
+                    if not turn_ts:
+                        turn_ts = str(prev.get("ts") or "")
 
-    if added_steps > 0:
-        total_turn = turn_inp + turn_cache + turn_out
-        if record_turn and total_turn > 0:
-            turn_summary = {
-                "conversation_id": conv_id,
-                "root_conversation_id": root_id,
-                "model": turn_model or "unknown",
-                "input_tokens": turn_inp,
-                "cache_read_tokens": turn_cache,
-                "output_tokens": turn_out,
-                "total_tokens": total_turn,
-                "est_usd": round(turn_cost, 8),
-                "steps": added_steps,
-                "ts": turn_ts or datetime.now().isoformat(timespec="seconds"),
-            }
-            ledger["today"]["turns"] = int(ledger["today"].get("turns", 0)) + 1
-            recent = ledger.setdefault("recent_turns", [])
-            recent.append(turn_summary)
-            if len(recent) > 100:
-                del recent[:-100]
+            total_turn = turn_inp + turn_cache + turn_out
+            if total_turn > 0:
+                turn_summary = {
+                    "conversation_id": conv_id,
+                    "root_conversation_id": root_id,
+                    "model": turn_model or "unknown",
+                    "input_tokens": turn_inp,
+                    "cache_read_tokens": turn_cache,
+                    "output_tokens": turn_out,
+                    "total_tokens": total_turn,
+                    "est_usd": round(turn_cost, 8),
+                    "steps": turn_steps or added_steps,
+                    "ts": turn_ts or datetime.now().isoformat(timespec="seconds"),
+                }
+                ledger["today"]["turns"] = int(ledger["today"].get("turns", 0)) + 1
+                recent = ledger.setdefault("recent_turns", [])
+                recent.append(turn_summary)
+                if len(recent) > 100:
+                    del recent[:-100]
+                ledger_dirty = True
 
-        ledger["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        write_json_atomic(LEDGER_PATH, ledger)
+        if ledger_dirty:
+            ledger["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            write_json_atomic(LEDGER_PATH, ledger)
 
     return {"added_steps": added_steps, "turn": turn_summary, "ledger": ledger}
 
@@ -323,11 +434,17 @@ def scan_transcripts_today() -> dict[str, Any]:
                 if not tp.is_file():
                     continue
                 try:
-                    if tp.stat().st_mtime < today_start_ts - 60:
+                    st = tp.stat()
+                    if st.st_mtime < today_start_ts - 60:
                         continue
+                    stat_key = (st.st_mtime_ns, st.st_size)
                 except OSError:
                     continue
+                cache_id = str(tp)
+                if _SCAN_STAT_CACHE.get(cache_id) == stat_key:
+                    continue
                 res = ingest_transcript_delta(tp, conversation_id=conv_dir.name, root_conversation_id=conv_dir.name, record_turn=False)
+                _SCAN_STAT_CACHE[cache_id] = stat_key
                 total_added += int(res.get("added_steps", 0))
         except Exception:
             continue
@@ -509,29 +626,30 @@ def _http_get_json_with_retry(url: str, headers: dict[str, str], timeout: float 
 
 def _update_api_balance_drop_ledger(provider_key: str, balance: float, currency: str) -> float:
     """Track observed balance drops today as account usage (currency-aware)."""
-    ledger = load_ledger()
-    today = local_today_str()
-    bal_map = ledger.setdefault("api_balance_ledger", {})
-    rec = bal_map.get(provider_key)
-    if not isinstance(rec, dict) or rec.get("date") != today or rec.get("currency") != currency:
-        rec = {
-            "date": today,
-            "currency": currency,
-            "last_balance": round(balance, 8),
-            "today_drop": 0.0,
-        }
-        bal_map[provider_key] = rec
-        write_json_atomic(LEDGER_PATH, ledger)
-        return 0.0
+    with _ledger_lock():
+        ledger = load_ledger()
+        today = local_today_str()
+        bal_map = ledger.setdefault("api_balance_ledger", {})
+        rec = bal_map.get(provider_key)
+        if not isinstance(rec, dict) or rec.get("date") != today or rec.get("currency") != currency:
+            rec = {
+                "date": today,
+                "currency": currency,
+                "last_balance": round(balance, 8),
+                "today_drop": 0.0,
+            }
+            bal_map[provider_key] = rec
+            write_json_atomic(LEDGER_PATH, ledger)
+            return 0.0
 
-    last_bal = float(rec.get("last_balance", balance))
-    today_drop = float(rec.get("today_drop", 0.0))
-    if balance < last_bal:
-        today_drop += last_bal - balance
-    rec["last_balance"] = round(balance, 8)
-    rec["today_drop"] = round(today_drop, 8)
-    write_json_atomic(LEDGER_PATH, ledger)
-    return today_drop
+        last_bal = float(rec.get("last_balance", balance))
+        today_drop = float(rec.get("today_drop", 0.0))
+        if balance < last_bal:
+            today_drop += last_bal - balance
+        rec["last_balance"] = round(balance, 8)
+        rec["today_drop"] = round(today_drop, 8)
+        write_json_atomic(LEDGER_PATH, ledger)
+        return today_drop
 
 
 def fetch_api_balance(provider_cfg: dict[str, Any], use_cache: bool = True) -> dict[str, Any]:

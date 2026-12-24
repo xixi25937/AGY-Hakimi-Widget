@@ -116,7 +116,7 @@ class WidgetControlServer(QObject):
                 if path == "/event":
                     outer.event_received.emit(payload)
                     self._send_json(200, {"ok": True})
-                elif path in ("/show", "/hide", "/toggle", "/refresh", "/quote", "/quit"):
+                elif path in ("/show", "/hide", "/toggle", "/refresh", "/quote", "/party", "/mascot", "/quit"):
                     outer.command_received.emit(path.lstrip("/"), payload)
                     self._send_json(200, {"ok": True})
                 else:
