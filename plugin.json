@@ -1,0 +1,14 @@
+{
+  "name": "agy-gemini-widget",
+  "displayName": "AGY 哈基米猫娘挂件",
+  "version": "1.0.0",
+  "description": "仿照 DeepSeek-Balance-Whale-Widget 为 Antigravity 打造的桌面悬浮猫娘挂件：实时记录本机 Token 与估算消耗、支持 agy usage 额度与可选外部 API 余额、内置 Gemini 娘/哈基米人设语录与 Q 弹音效。",
+  "logo": "assets/logo.png",
+  "homepage": "https://github.com/xixi25937/AGY-Hakimi-Widget#readme",
+  "repository": "https://github.com/xixi25937/AGY-Hakimi-Widget",
+  "suggestedPrompts": [
+    "显示 AGY 哈基米猫娘挂件",
+    "查看我今天的 AGY Token 用量和缓存命中率",
+    "帮我弹一条新的 Gemini 娘语录"
+  ]
+}

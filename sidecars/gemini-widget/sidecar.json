@@ -1,0 +1,10 @@
+{
+  "display_name": "AGY 哈基米猫娘挂件",
+  "description": "随 Antigravity App 自动运行的桌面悬浮猫娘挂件（实时 Token 账本、语录气泡与音效）。",
+  "command": "pythonw",
+  "args": [
+    "../../widget/main.py",
+    "--from-sidecar"
+  ],
+  "restart_policy": "on-failure"
+}

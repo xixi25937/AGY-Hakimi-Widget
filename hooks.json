@@ -1,0 +1,32 @@
+{
+  "agy-gemini-widget": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python -c \"import os,runpy,pathlib;h=pathlib.Path.home();cands=[os.environ.get('PLUGIN_ROOT',''),os.environ.get('AGY_PLUGIN_ROOT',''),str(h/'.gemini/config/plugins/agy-gemini-widget'),'.agents/plugins/agy-gemini-widget'];hit=next((pathlib.Path(d)/'hooks/hook_bridge.py' for d in cands if d and (pathlib.Path(d)/'hooks/hook_bridge.py').is_file()),None);runpy.run_path(str(hit),run_name='__main__') if hit else print('{}',end='')\"",
+        "timeout": 4
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -c \"import os,runpy,pathlib;h=pathlib.Path.home();cands=[os.environ.get('PLUGIN_ROOT',''),os.environ.get('AGY_PLUGIN_ROOT',''),str(h/'.gemini/config/plugins/agy-gemini-widget'),'.agents/plugins/agy-gemini-widget'];hit=next((pathlib.Path(d)/'hooks/hook_bridge.py' for d in cands if d and (pathlib.Path(d)/'hooks/hook_bridge.py').is_file()),None);runpy.run_path(str(hit),run_name='__main__') if hit else print('{}',end='')\"",
+        "timeout": 4
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python -c \"import os,runpy,pathlib;h=pathlib.Path.home();cands=[os.environ.get('PLUGIN_ROOT',''),os.environ.get('AGY_PLUGIN_ROOT',''),str(h/'.gemini/config/plugins/agy-gemini-widget'),'.agents/plugins/agy-gemini-widget'];hit=next((pathlib.Path(d)/'hooks/hook_bridge.py' for d in cands if d and (pathlib.Path(d)/'hooks/hook_bridge.py').is_file()),None);runpy.run_path(str(hit),run_name='__main__') if hit else print('{}',end='')\"",
+        "timeout": 4
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -c \"import os,runpy,pathlib;h=pathlib.Path.home();cands=[os.environ.get('PLUGIN_ROOT',''),os.environ.get('AGY_PLUGIN_ROOT',''),str(h/'.gemini/config/plugins/agy-gemini-widget'),'.agents/plugins/agy-gemini-widget'];hit=next((pathlib.Path(d)/'hooks/hook_bridge.py' for d in cands if d and (pathlib.Path(d)/'hooks/hook_bridge.py').is_file()),None);runpy.run_path(str(hit),run_name='__main__') if hit else print('{}',end='')\"",
+        "timeout": 4
+      }
+    ]
+  }
+}

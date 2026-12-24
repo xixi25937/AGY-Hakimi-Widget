@@ -1,0 +1,92 @@
+# AGY-Hakimi-Widget（AGY 哈基米猫娘挂件）
+
+<p align="center">
+  <img src="assets/gemini-cat.png" alt="AGY Hakimi Mascot" width="200" />
+</p>
+
+仿照 [MeteorNOX/DeepSeek-Balance-Whale-Widget](https://github.com/MeteorNOX/DeepSeek-Balance-Whale-Widget)（及其桌面跟随思路 [Yang-huai406/Codex-Whale-Public](https://github.com/Yang-huai406/Codex-Whale-Public)）为 **Google Antigravity (AGY)** 打造的 Windows 桌面悬浮猫娘挂件与原生 AGY 插件。
+
+## 主要功能
+
+- **专属猫娘角色**：默认内置透明背景 Q 版星芒猫娘素材（边缘 BFS 泛洪抠图，完整保留瞳孔高光与耳毛），支持待机呼吸、点击 Q 弹按压回弹动画，也支持自定义 PNG / GIF 动图。
+- **拖拽四分之一区吸附 & 左吸附水平翻转**：松手自动贴边（左上 / 右上 / 左下 / 右下或自由位置），贴左边时角色自动水平镜像翻转、气泡与尾巴同步切换方向且文字保持正向。
+- **跟随 Antigravity 前台窗口**：默认仅在 `Antigravity.exe` 处于前台（或操作挂件 / 设置面板）时显示，切到其他软件或最小化时自动隐藏；也可在设置里切换为“独立桌面常驻模式”。
+- **真实 AGY 用量账本**：
+  - 通过 Antigravity `hooks.json`（`SessionStart` / `PreInvocation` / `PostInvocation` / `Stop`）实时感知思考状态与每轮结算；
+  - 增量解析 `transcript.jsonl` 中的 `input_tokens`（未缓存输入）、`cache_read_tokens`、`output_tokens`、`model`，按 `(conversation_id, step_index)` 严格去重；
+  - 启动及每 60 秒自动补扫当日记录，提供按模型统计、最近轮次、近 7 天 / 365 天归档与 JSON 导出。
+- **Gemini 娘 / 哈基米人设语录**：内置 6 大分类共 **54 条**中文二创语录（算力大小姐 / 傲娇哈基米 / 彩虹屁大师 / 故障极其猫 / 双子精分 / 摸鱼关怀），气泡内不暴露人设标签，采用圆润 Q 感字体；支持在设置中筛选分类与增删自定义语录。
+- **AGY 额度 & 可选外部 API 余额**：
+  - 后台调用官方 `agy usage --json`（CLI 未登录时会友好降级，并在设置页提供一键打开 `agy login` 按钮）；
+  - 可选配置 DeepSeek（优先非零 CNY 币种）、OpenRouter、Moonshot / Kimi 或自定义 JSON 余额接口。
+- **纯本地合成音效**：内置三套 WAV 音效（哈基米喵系 / 星光叮咚 / Q弹啵啵）+ 轮次完成星光琶音，支持内存音量缩放与自定义 WAV 导入。
+- **DPI 自适应与屏幕安全钳制**：按 `GetDpiForWindow(hwnd) / 96.0` 自动将 Win32 物理坐标换算为 Qt 逻辑坐标，防止高分屏缩放下掉出屏幕或被任务栏遮挡。
+
+## 快速开始
+
+### 1. 克隆并安装依赖（Windows）
+
+需要 **Python 3.10+**，安装 `PySide6` 与 `Pillow`（音效基于 Python 标准库 `winsound`，无需额外音频包）：
+
+```powershell
+git clone https://github.com/xixi25937/AGY-Hakimi-Widget.git
+cd AGY-Hakimi-Widget
+pip install -r requirements.txt
+```
+
+### 2. 作为 AGY 全局插件安装（推荐）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\安装到AGY插件.ps1
+```
+
+插件会同步到 `%USERPROFILE%\.gemini\config\plugins\agy-gemini-widget\`，包含：
+- `plugin.json`（插件元数据）
+- `hooks.json`（实时思考与轮次结算钩子）
+- `sidecars/gemini-widget/sidecar.json`（随 Antigravity App 自动启停）
+- `skills/agy-gemini-widget/SKILL.md`（对话内控制挂件的技能）
+
+卸载时运行 `卸载AGY插件.ps1`（会保留你的账本与配置数据）。
+
+### 3. 手动启动 / 停止
+
+- 双击 `启动挂件.bat` 启动
+- 双击 `停止挂件.bat` 退出
+
+## 常用交互与快捷键
+
+| 操作 | 效果 |
+| --- | --- |
+| 左键点击猫娘 / 气泡 | 循环切换：`今日用量`（数字滚动）→ `最近一轮` → `额度 / API 余额` → `随机语录` → 收起 |
+| 拖拽松手 | 四分之一区域自动贴边吸附（拖至左缘自动镜像翻转） |
+| 悬停右上角 `⋯` 或右键菜单 | 打开 5 页设置与账本面板 |
+| `Alt + Shift + G` | 全局显示 / 隐藏挂件 |
+| 系统托盘图标 | 显示/隐藏、弹语录、切换跟随模式、重置位置、立即刷新、退出 |
+
+## 重建角色抠图与音效（可选）
+
+仓库已内置成品素材（`assets/gemini-cat.png`、`assets/logo.png`、`assets/sounds/*.wav`）。如需替换为自己的原图并重新合成音效：
+
+```powershell
+python scripts/prepare_assets.py <你的原图路径.png>
+```
+
+（也支持通过环境变量 `MASCOT_SRC` 指定源图；不传参数时仅重新合成音效。）
+
+## 运行测试
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+## 数据目录与隐私说明
+
+- 持久化数据位于 `%USERPROFILE%\.gemini\antigravity\agy-gemini-widget\`（`config.json`、`ledger.json`、`cursors.json`、`custom_quotes.json`）。
+- 仅使用官方文档化的 `hooks.json`、`transcript.jsonl` 与 `agy usage --json`，不探测未公开接口，也不会修改 Antigravity 的 `config.json`。
+- 估算金额基于内置参考单价计算，**非官方账单**，仅供参考。
+- 外部 API Key 仅保存在本机 `config.json` 中，不会上传。
+
+## 致谢与许可
+
+- 灵感与核心交互参考：[MeteorNOX/DeepSeek-Balance-Whale-Widget](https://github.com/MeteorNOX/DeepSeek-Balance-Whale-Widget)（MIT）及 [Yang-huai406/Codex-Whale-Public](https://github.com/Yang-huai406/Codex-Whale-Public)（MIT）。
+- 本项目采用 [MIT License](LICENSE) 开源。

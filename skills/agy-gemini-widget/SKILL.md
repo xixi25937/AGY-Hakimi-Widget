@@ -1,0 +1,31 @@
+---
+name: agy-gemini-widget
+description: Control the AGY 哈基米猫娘挂件 floating desktop widget and inspect today's Antigravity token/cost usage ledger via its localhost API (http://127.0.0.1:19487).
+---
+
+# AGY 哈基米猫娘挂件
+
+Use this skill when the user asks to show, hide, toggle, refresh, send a quote to, or check today's usage from **AGY 哈基米猫娘挂件**.
+
+## Localhost Control API (`http://127.0.0.1:19487`)
+
+On Windows PowerShell:
+
+- Check health: `Invoke-RestMethod http://127.0.0.1:19487/health`
+- Query today's usage ledger: `Invoke-RestMethod http://127.0.0.1:19487/status`
+- Show widget: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/show`
+- Hide widget: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/hide`
+- Toggle visibility: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/toggle`
+- Refresh data now: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/refresh`
+- Pop a random Gemini persona quote: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/quote`
+- Stop widget: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/quit`
+
+If the widget is not running yet, launch it with:
+
+```powershell
+Start-Process pythonw -ArgumentList "$env:USERPROFILE\.gemini\config\plugins\agy-gemini-widget\widget\main.py"
+```
+
+## Persistent Data Directory
+
+`%USERPROFILE%\.gemini\antigravity\agy-gemini-widget\` stores `config.json`, `ledger.json`, `cursors.json`, and `custom_quotes.json`.
