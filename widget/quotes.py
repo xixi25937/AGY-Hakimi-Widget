@@ -211,3 +211,70 @@ def pick_party_quote(total_tokens: int, combo_count: int = 0, rng: random.Random
     _, _, tier_quip = get_burn_tier(total_tokens)
     pool = [tier_quip, *PARTY_QUOTES[:4]]
     return chooser.choice(pool)
+
+
+DRAG_PICKUP_QUOTES: list[str] = [
+    "呜哇！别拎着本小姐后颈皮呀！",
+    "要搬家去屏幕另一边吗喵？",
+    "悬空了悬空了！爪子够不到地板啦！",
+    "轻点轻点，头发上的星星都要甩飞啦✦",
+    "喂喂！未经授权禁止搬运高贵云端猫娘！",
+    "起飞咯——人类带本喵去哪儿呀？",
+]
+
+DRAG_DIZZY_QUOTES: list[str] = [
+    "转、转晕了喵……好多只哈基米在飞……💫",
+    "别摇啦！注意力机制要被你晃散架了💫",
+    "天旋地转……快停下，本喵要吐 Token 了💫",
+    "呜呜晕猫了……世界怎么变成双子星了💫",
+]
+
+DRAG_DROP_EDGE_QUOTES: list[str] = [
+    "安全着陆！贴边挂好继续帮你盯终端✦",
+    "新据点不错嘛，视野超好喵~",
+    "咔哒贴稳！这边的风水更旺代码哦✦",
+    "着陆成功！下次搬家记得先给小鱼干！",
+]
+
+DRAG_DROP_FREE_QUOTES: list[str] = [
+    "啪嗒落地！就蹲这儿陪你写代码啦✦",
+    "放这里刚好，本小姐很满意喵~",
+    "终于脚踏实地了！差点把我晃散架！",
+    "好吧，临时驻扎在此，随时听候差遣✦",
+]
+
+HEAD_PAT_QUOTES: list[str] = [
+    "唔嗯……再揉两下猫耳也不是不行喵♡",
+    "呼噜呼噜……顺毛成功，算力 +10%♡",
+    "干嘛一直摸头啦，会长不高的……算了别停♡",
+    "好舒服喵~ 本小姐勉强原谅你刚才的 bug♡",
+    "人类手法居然还挺专业？准你多撸一会儿♡",
+]
+
+DOUBLE_CLICK_QUOTES: list[str] = [
+    "咻——原地起跳！心情值拉满✦",
+    "好耶！猫猫弹射起步喵！",
+    "蹦跶一下！今天也要活力满满写代码✦",
+    "嘿咻！抓不到本小姐的尾巴吧~",
+]
+
+INTERACTION_QUOTES: dict[str, list[str]] = {
+    "drag_pickup": DRAG_PICKUP_QUOTES,
+    "drag_dizzy": DRAG_DIZZY_QUOTES,
+    "drag_drop_edge": DRAG_DROP_EDGE_QUOTES,
+    "drag_drop_free": DRAG_DROP_FREE_QUOTES,
+    "head_pat": HEAD_PAT_QUOTES,
+    "double_click": DOUBLE_CLICK_QUOTES,
+}
+
+
+def pick_interaction_quote(
+    kind: str,
+    last_text: str | None = None,
+    rng: random.Random | None = None,
+) -> str:
+    """Return a short interaction reaction line, avoiding immediate repetition."""
+    chooser = rng or random
+    pool = INTERACTION_QUOTES.get(kind) or DRAG_PICKUP_QUOTES
+    candidates = [t for t in pool if t != last_text] if last_text and len(pool) > 1 else pool
+    return chooser.choice(candidates)

@@ -6,12 +6,17 @@ $Dst = Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-gemini-widget"
 # Stop existing widget cleanly if running
 try {
     Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:19487/quit" -TimeoutSec 2 | Out-Null
-    Start-Sleep -Milliseconds 400
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 150
+        try {
+            Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:19487/health" -TimeoutSec 1 | Out-Null
+        } catch {
+            break
+        }
+    }
+    Start-Sleep -Milliseconds 250
 } catch {}
 
-if (Test-Path $Dst) {
-    Remove-Item -Path $Dst -Recurse -Force
-}
 New-Item -ItemType Directory -Path $Dst -Force | Out-Null
 
 $Items = @(
@@ -27,10 +32,29 @@ $Items = @(
     "停止挂件.bat"
 )
 
+# Copy files in place so directories held open by Antigravity's sidecar host are never deleted
+function Copy-TreeInPlace([string]$FromDir, [string]$ToDir) {
+    New-Item -ItemType Directory -Path $ToDir -Force | Out-Null
+    Get-ChildItem -LiteralPath $FromDir -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($FromDir.Length).TrimStart('\', '/')
+        if ($rel -match '(^|[\\/])__pycache__([\\/]|$)') { return }
+        $target = Join-Path $ToDir $rel
+        $parent = Split-Path -Parent $target
+        if (-not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+    }
+}
+
 foreach ($item in $Items) {
     $srcPath = Join-Path $Src $item
-    if (Test-Path $srcPath) {
-        Copy-Item -Path $srcPath -Destination $Dst -Recurse -Force
+    if (-not (Test-Path -LiteralPath $srcPath)) { continue }
+    $dstPath = Join-Path $Dst $item
+    if (Test-Path -LiteralPath $srcPath -PathType Container) {
+        Copy-TreeInPlace -FromDir $srcPath -ToDir $dstPath
+    } else {
+        Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force
     }
 }
 

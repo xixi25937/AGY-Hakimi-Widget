@@ -100,6 +100,17 @@ class TestQuotes(unittest.TestCase):
         combo_msg = quotes.pick_party_quote(100_000, combo_count=5)
         self.assertTrue(combo_msg)
 
+    def test_interaction_quotes(self) -> None:
+        self.assertGreaterEqual(len(quotes.INTERACTION_QUOTES), 6)
+        for kind, pool in quotes.INTERACTION_QUOTES.items():
+            first = quotes.pick_interaction_quote(kind)
+            self.assertIn(first, pool)
+            for _ in range(8):
+                nxt = quotes.pick_interaction_quote(kind, last_text=first)
+                self.assertIn(nxt, pool)
+                if len(pool) > 1:
+                    self.assertNotEqual(nxt, first)
+
 
 class TestSounds(unittest.TestCase):
     def test_wav_headers_and_volume_scaling(self) -> None:
@@ -387,6 +398,47 @@ class TestHeadlessGUI(unittest.TestCase):
             "assert g.left() <= pt.x() <= g.right() and g.top() <= pt.y() + w.height() - 1 <= g.bottom(), f'out of screen: {pt} vs {g}'; "
             "w.open_settings(); "
             "assert w._settings_dlg is not None; "
+            "import time; "
+            "from PySide6.QtCore import QEvent, QPoint, QPointF, Qt; "
+            "from PySide6.QtGui import QMouseEvent, QWheelEvent; "
+            "import widget.quotes as wq; "
+            "w.cfg['sound_enabled'] = False; "
+            "w.cfg['bubble_enabled'] = True; "
+            "mr = w._mascot_rect(); "
+            "mc = mr.center(); "
+            "g0 = w.mapToGlobal(mc.toPoint()); "
+            "w.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, mc, QPointF(g0), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)); "
+            "assert w._pressed_on_mascot is True; "
+            "[w.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, mc, QPointF(g0.x() + dx, g0.y()), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)) for dx in (25, -25, 25, -25, 25, -25)]; "
+            "assert w._dragging is True; "
+            "assert w._dizzy_until > time.monotonic(), 'shake did not trigger dizzy'; "
+            "assert w.bubble.quote_text in wq.DRAG_DIZZY_QUOTES, f'unexpected dizzy quote: {w.bubble.quote_text}'; "
+            "[w._tick_anim() for _ in range(4)]; "
+            "assert abs(w._tilt_deg) > 0.1, f'tilt stayed zero: {w._tilt_deg}'; "
+            "assert w.grab().size() == w.size(); "
+            "w.mouseReleaseEvent(QMouseEvent(QEvent.Type.MouseButtonRelease, mc, QPointF(g0), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)); "
+            "assert w._dragging is False; "
+            "w._dizzy_until = 0.0; w.bubble.visible = False; w.bubble.cost_bubble_active = False; w._particles.clear(); "
+            "head_y = mr.top() + mr.height() * 0.30; "
+            "[w.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, QPointF(mc.x() + off, head_y), QPointF(w.mapToGlobal(QPoint(int(mc.x() + off), int(head_y)))), Qt.NoButton, Qt.NoButton, Qt.NoModifier)) for off in (-30, 30, -30, 30, -30)]; "
+            "assert any(pt['kind'] == 'heart' for pt in w._particles), 'head pat spawned no hearts'; "
+            "assert w.bubble.quote_text in wq.HEAD_PAT_QUOTES, f'unexpected head pat quote: {w.bubble.quote_text}'; "
+            "w._click_times.clear(); w.bubble.cost_bubble_active = False; "
+            "w.mouseDoubleClickEvent(QMouseEvent(QEvent.Type.MouseButtonDblClick, mc, QPointF(g0), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)); "
+            "assert w._hop_vy < 0.0 and len(w._click_times) == 1; "
+            "assert w.bubble.quote_text in wq.DOUBLE_CLICK_QUOTES; "
+            "[w._tick_anim() for _ in range(30)]; "
+            "assert w._hop_y == 0.0 and w._hop_vy == 0.0, f'hop did not land: {w._hop_y} {w._hop_vy}'; "
+            "old_scale = w._scale(); "
+            "w.wheelEvent(QWheelEvent(mc, QPointF(g0), QPoint(0, 0), QPoint(0, 120), Qt.NoButton, Qt.ControlModifier, Qt.NoScrollPhase, False)); "
+            "assert abs(w._scale() - min(2.2, round(old_scale + 0.1, 2))) < 1e-6, f'ctrl wheel scale mismatch: {old_scale} -> {w._scale()}'; "
+            "mc = w._mascot_rect().center(); g0 = w.mapToGlobal(mc.toPoint()); "
+            "w.show_today_stat(animate_roll=False); "
+            "w.wheelEvent(QWheelEvent(mc, QPointF(g0), QPoint(0, 0), QPoint(0, -120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)); "
+            "assert w.bubble.visible and w._cycle_idx == 1, f'wheel cycle failed: {w._cycle_idx}'; "
+            "w.bubble.visible = False; w._hop_vy = 0.0; "
+            "w.wheelEvent(QWheelEvent(mc, QPointF(g0), QPoint(0, 0), QPoint(0, 120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)); "
+            "assert w._hop_vy < 0.0, 'plain wheel over mascot did not hop'; "
             "print('GUI_OK')"
         )
         proc = subprocess.run([sys.executable, "-c", code], env=env, text=True, capture_output=True, timeout=15)

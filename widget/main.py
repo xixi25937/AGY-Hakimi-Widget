@@ -139,7 +139,13 @@ from widget.paths import (
     read_json,
     save_config,
 )
-from widget.quotes import get_burn_tier, pick_party_quote, pick_quote, pick_turn_reaction
+from widget.quotes import (
+    get_burn_tier,
+    pick_interaction_quote,
+    pick_party_quote,
+    pick_quote,
+    pick_turn_reaction,
+)
 from widget.server import WidgetControlServer, notify_existing_instance
 from widget.settings_dialog import SettingsDialog
 from widget.sounds import SoundPlayer
@@ -278,6 +284,27 @@ class GeminiCatWidget(QWidget):
         self._phase = 0.0
         self._particles: list[dict[str, float | str]] = []
         self._click_times: list[float] = []
+        self._tilt_deg = 0.0
+        self._tilt_target = 0.0
+        self._tilt_v = 0.0
+        self._hop_y = 0.0
+        self._hop_vy = 0.0
+        self._drag_lift_y = 0.0
+        self._dizzy_until = 0.0
+        self._last_dizzy_ts = 0.0
+        self._shake_times: list[float] = []
+        self._shake_last_dir = 0
+        self._last_drag_global: QPoint | None = None
+        self._drag_trail_ts = 0.0
+        self._drag_distance = 0.0
+        self._rub_last_x: float | None = None
+        self._rub_last_dir = 0
+        self._rub_accum = 0.0
+        self._rub_reversals = 0
+        self._rub_last_ts = 0.0
+        self._rub_heart_ts = 0.0
+        self._rub_cooldown_until = 0.0
+        self._last_interaction_quote = ""
 
         # Thinking indicator
         self._thinking_until = 0.0
@@ -988,22 +1015,28 @@ class GeminiCatWidget(QWidget):
         )
         self.update()
 
-    def spawn_party_particles(self, count: int = 18) -> None:
+    def _spawn_particles(
+        self,
+        count: int = 18,
+        kinds: tuple[str, ...] = ("star", "heart", "pixel"),
+        palette: tuple[str, ...] = ("#A8B2FF", "#E692F2", "#FCD660", "#C4E8FF", "#FF8AC4", "#FFFFFF"),
+        y_ratio: float = 0.28,
+        speed_scale: float = 1.0,
+        vx_bias: float = 0.0,
+    ) -> None:
         s = self._scale()
         mr = self._mascot_rect()
-        palette = ("#A8B2FF", "#E692F2", "#FCD660", "#C4E8FF", "#FF8AC4", "#FFFFFF")
-        kinds = ("star", "heart", "pixel")
         cx = mr.center().x()
-        cy = mr.top() + mr.height() * 0.28
+        cy = mr.top() + mr.height() * y_ratio + self._hop_y + self._drag_lift_y
         for _ in range(max(1, int(count))):
             angle = random.uniform(-math.pi * 0.88, -math.pi * 0.12)
-            speed = random.uniform(2.2, 5.6) * s
+            speed = random.uniform(2.2, 5.6) * s * speed_scale
             life = random.uniform(0.85, 1.45)
             self._particles.append({
                 "x": cx + random.uniform(-mr.width() * 0.26, mr.width() * 0.26),
                 "y": cy + random.uniform(-mr.height() * 0.10, mr.height() * 0.16),
-                "vx": math.cos(angle) * speed,
-                "vy": math.sin(angle) * speed - random.uniform(0.6, 1.8) * s,
+                "vx": math.cos(angle) * speed + vx_bias * s,
+                "vy": math.sin(angle) * speed - random.uniform(0.6, 1.8) * s * speed_scale,
                 "size": random.uniform(3.5, 6.5) * s,
                 "life": life,
                 "max_life": life,
@@ -1013,6 +1046,48 @@ class GeminiCatWidget(QWidget):
         if len(self._particles) > 80:
             del self._particles[:-80]
         self.update()
+
+    def spawn_party_particles(self, count: int = 18) -> None:
+        self._spawn_particles(count=count)
+
+    def _show_interaction_bubble(self, kind: str, close_ms: int = 3600) -> None:
+        if not self.cfg.get("bubble_enabled", True):
+            return
+        msg = pick_interaction_quote(kind, last_text=self._last_interaction_quote)
+        self._last_interaction_quote = msg
+        self.bubble = BubbleState(
+            visible=True,
+            mode="quote",
+            badge="",
+            quote_text=msg,
+            cost_bubble_active=False,
+        )
+        self._cycle_idx = -1
+        self._turn_close_timer.stop()
+        if close_ms > 0:
+            self._turn_close_timer.start(close_ms)
+        self.update()
+
+    def _trigger_hop(self, strength: float = 1.0) -> None:
+        self._hop_vy = -7.8 * strength * self._scale()
+        self._squish_vx -= 0.05 * strength
+        self._squish_vy += 0.09 * strength
+        self.update()
+
+    def _trigger_dizzy(self) -> None:
+        now = time.monotonic()
+        self._dizzy_until = now + 3.2
+        self._last_dizzy_ts = now
+        self._shake_times.clear()
+        self._tilt_v += random.choice((-7.0, 7.0))
+        self._spawn_particles(8, kinds=("star", "pixel"), y_ratio=0.16, speed_scale=0.8)
+        self.sound_player.play(
+            "thinking",
+            sound_set=str(self.cfg.get("sound_set", "meow")),
+            volume=float(self.cfg.get("volume", 0.6)),
+            enabled=bool(self.cfg.get("sound_enabled", True)),
+        )
+        self._show_interaction_bubble("drag_dizzy", close_ms=4200)
 
     def show_party_bubble(self, combo_count: int = 0) -> None:
         self._turn_close_timer.stop()
@@ -1065,8 +1140,8 @@ class GeminiCatWidget(QWidget):
         self._cycle_idx = -1
         self.update()
 
-    def _advance_cycle(self) -> None:
-        if self.bubble.cost_bubble_active:
+    def _advance_cycle(self, step: int = 1, allow_close: bool = True) -> None:
+        if self.bubble.cost_bubble_active and allow_close:
             self._turn_close_timer.stop()
             self.bubble.cost_bubble_active = False
             self.bubble.visible = False
@@ -1074,7 +1149,12 @@ class GeminiCatWidget(QWidget):
             self.update()
             return
 
-        nxt = (self._cycle_idx + 1) % 6
+        if allow_close:
+            nxt = (self._cycle_idx + step) % 6
+        else:
+            self._turn_close_timer.stop()
+            self.bubble.cost_bubble_active = False
+            nxt = ((self._cycle_idx if self._cycle_idx >= 0 else 0) + step) % 5
         if nxt == 0:
             self.show_today_stat(animate_roll=True)
         elif nxt == 1:
@@ -1153,7 +1233,64 @@ class GeminiCatWidget(QWidget):
     # ---- Animation Tick ----
     def _tick_anim(self) -> None:
         self._phase += 0.08
+        now = time.monotonic()
+        s = self._scale()
         dirty = False
+
+        # Relax gentle rub squish shortly after mouse stops rubbing
+        if (
+            not self._dragging
+            and not self._pressed_on_mascot
+            and self._rub_last_ts > 0.0
+            and (now - self._rub_last_ts) > 0.35
+            and (self._squish_target_x != 1.0 or self._squish_target_y != 1.0)
+        ):
+            self._squish_target_x = 1.0
+            self._squish_target_y = 1.0
+
+        # Smooth lift while picked up by drag
+        target_lift = -6.0 * s if (self._dragging and self._pressed_on_mascot) else 0.0
+        lift_diff = target_lift - self._drag_lift_y
+        if abs(lift_diff) > 0.1:
+            self._drag_lift_y += lift_diff * 0.35
+            dirty = True
+        elif target_lift == 0.0 and self._drag_lift_y != 0.0:
+            self._drag_lift_y = 0.0
+            dirty = True
+
+        # Double-click / wheel hop arc with landing squish
+        if self._hop_y < 0.0 or self._hop_vy < 0.0:
+            self._hop_vy += 1.15 * s
+            self._hop_y += self._hop_vy
+            top_limit = -34.0 * s
+            if self._hop_y < top_limit:
+                self._hop_y = top_limit
+                if self._hop_vy < 0.0:
+                    self._hop_vy = 0.0
+            if self._hop_y >= 0.0:
+                impact = min(1.3, max(0.3, abs(self._hop_vy) / max(1.0, 8.0 * s)))
+                self._hop_y = 0.0
+                self._hop_vy = 0.0
+                self._squish_vx += 0.11 * impact
+                self._squish_vy -= 0.14 * impact
+            dirty = True
+
+        # Spring physics for pendulum drag tilt & dizzy wobble
+        if now < self._dizzy_until:
+            eff_target = math.sin(self._phase * 3.4) * 11.0 * max(0.25, (self._dizzy_until - now) / 3.2)
+            dirty = True
+        else:
+            if self._dragging:
+                self._tilt_target *= 0.84
+            eff_target = self._tilt_target
+        self._tilt_v = (self._tilt_v + (eff_target - self._tilt_deg) * 0.24) * 0.68
+        if abs(self._tilt_v) > 0.02 or abs(eff_target - self._tilt_deg) > 0.05:
+            self._tilt_deg = max(-16.0, min(16.0, self._tilt_deg + self._tilt_v))
+            dirty = True
+        elif abs(eff_target) <= 0.05 and abs(self._tilt_deg) > 0.0:
+            self._tilt_deg = 0.0
+            self._tilt_v = 0.0
+            dirty = True
 
         # Spring physics for Q-弹 squish bounce
         k = 0.30
@@ -1244,6 +1381,41 @@ class GeminiCatWidget(QWidget):
                 painter.drawRect(QRectF(round(x - sq / 2.0), round(y - sq / 2.0), sq, sq))
         painter.restore()
 
+    def _draw_dizzy_stars(self, painter: QPainter, mr: QRectF, s: float) -> None:
+        rem = self._dizzy_until - time.monotonic()
+        if rem <= 0.0:
+            return
+        alpha = max(0, min(255, int(255 * min(1.0, rem / 0.6))))
+        cx = mr.center().x()
+        cy = max(10.0 * s, mr.top() + 8.0 * s + self._hop_y + self._drag_lift_y)
+        rx = mr.width() * 0.28
+        ry = 7.5 * s
+        colors = ("#FCD660", "#E692F2", "#A8B2FF")
+        painter.save()
+        pen_color = QColor("#3B2D7A")
+        pen_color.setAlpha(alpha)
+        painter.setPen(QPen(pen_color, 1.1))
+        for idx, hex_c in enumerate(colors):
+            ang = self._phase * 2.1 + idx * (2.0 * math.pi / 3.0)
+            x = cx + math.cos(ang) * rx
+            y = cy + math.sin(ang) * ry
+            r = (4.6 + 1.1 * math.sin(ang)) * s
+            inner = r * 0.36
+            col = QColor(hex_c)
+            col.setAlpha(alpha)
+            painter.setBrush(col)
+            painter.drawPolygon(QPolygonF([
+                QPointF(x, y - r),
+                QPointF(x + inner, y - inner),
+                QPointF(x + r, y),
+                QPointF(x + inner, y + inner),
+                QPointF(x, y + r),
+                QPointF(x - inner, y + inner),
+                QPointF(x - r, y),
+                QPointF(x - inner, y - inner),
+            ]))
+        painter.restore()
+
     # ---- Painting ----
     def paintEvent(self, _event: Any) -> None:
         painter = QPainter(self)
@@ -1255,18 +1427,15 @@ class GeminiCatWidget(QWidget):
         if self.bubble.visible:
             draw_speech_bubble(painter, self._bubble_rect(), self._flipped, self.bubble, scale=s)
 
-        # Draw mascot with bottom-center anchor for squish + idle breathing
+        # Draw mascot with bottom-center anchor for squish/hop/lift and centered drag tilt
         mr = self._mascot_rect()
         pm = self._mascot_movie.currentPixmap() if self._mascot_movie else self._mascot_pixmap
         if not pm.isNull():
             breath_y = math.sin(self._phase * 0.7) * 2.2 * s if self.cfg.get("breath_enabled", True) else 0.0
             anchor_x = mr.center().x()
-            anchor_y = mr.bottom() + breath_y
+            anchor_y = mr.bottom() + breath_y + self._hop_y + self._drag_lift_y
 
-            painter.save()
-            painter.translate(anchor_x, anchor_y)
             flip_x = -1.0 if self._flipped else 1.0
-            painter.scale(flip_x * self._squish_x, self._squish_y)
             dpr = self.devicePixelRatioF()
             tw = max(1, int(mr.width() * dpr))
             th = max(1, int(mr.height() * dpr))
@@ -1279,15 +1448,22 @@ class GeminiCatWidget(QWidget):
                 scaled.setDevicePixelRatio(dpr)
                 self._scaled_pm_cache_key = cache_key
                 self._scaled_pm_cache = scaled
-            if self._is_pixel_mascot:
-                painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
-            # Center horizontally and align bottom
             sw = scaled.width() / dpr
             sh = scaled.height() / dpr
-            painter.drawPixmap(QPointF(-sw / 2.0, -sh), scaled)
+            center_y = anchor_y - (sh * self._squish_y) * 0.5
+
+            painter.save()
+            painter.translate(anchor_x, center_y)
+            if abs(self._tilt_deg) > 0.05:
+                painter.rotate(self._tilt_deg)
+            painter.scale(flip_x * self._squish_x, self._squish_y)
+            if self._is_pixel_mascot:
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
+            painter.drawPixmap(QPointF(-sw / 2.0, -sh / 2.0), scaled)
             painter.restore()
 
-        # Celebratory star/heart/pixel particle burst
+        # Dizzy orbiting stars & celebratory particles
+        self._draw_dizzy_stars(painter, mr, s)
         self._draw_particles(painter)
 
         # Thinking sparkle chip
@@ -1322,6 +1498,8 @@ class GeminiCatWidget(QWidget):
         self._hover_leave_timer.start(450)
 
     def _on_hover_leave_timeout(self) -> None:
+        if self._dragging:
+            return
         if self.isVisible():
             s = self._scale()
             local = QPointF(self.mapFromGlobal(QCursor.pos()))
@@ -1333,6 +1511,14 @@ class GeminiCatWidget(QWidget):
                 self._hover_leave_timer.start(250)
                 return
         self._hovered = False
+        self._tilt_target = 0.0
+        self._rub_last_x = None
+        self._rub_accum = 0.0
+        self._rub_reversals = 0
+        self.setCursor(Qt.ArrowCursor)
+        if not self._pressed_on_mascot:
+            self._squish_target_x = 1.0
+            self._squish_target_y = 1.0
         self.update()
 
     def mousePressEvent(self, event: Any) -> None:
@@ -1356,8 +1542,13 @@ class GeminiCatWidget(QWidget):
             return
 
         self._press_global = event.globalPosition().toPoint()
+        self._last_drag_global = self._press_global
         self._press_win_pos = self.pos()
         self._dragging = False
+        self._drag_distance = 0.0
+        self._drag_trail_ts = 0.0
+        self._shake_times.clear()
+        self._shake_last_dir = 0
 
         if self._pressed_on_mascot:
             self._squish_target_x = 1.07
@@ -1372,14 +1563,135 @@ class GeminiCatWidget(QWidget):
             )
 
     def mouseMoveEvent(self, event: Any) -> None:
-        if self._press_global is None or self._press_win_pos is None:
+        now = time.monotonic()
+        s = self._scale()
+        if self._press_global is not None and self._press_win_pos is not None:
+            gpos = event.globalPosition().toPoint()
+            delta = gpos - self._press_global
+            if not self._dragging and (delta.x() * delta.x() + delta.y() * delta.y()) >= 9:
+                self._dragging = True
+                self._snap_anim.stop()
+                self.setCursor(Qt.ClosedHandCursor)
+                self._last_drag_global = gpos
+                if self._pressed_on_mascot:
+                    self._squish_target_x = 0.90
+                    self._squish_target_y = 1.08
+                    self._squish_vy += 0.06
+                    self._show_interaction_bubble("drag_pickup", close_ms=8000)
+            if self._dragging:
+                self.move(self._press_win_pos + delta)
+                step = gpos - (self._last_drag_global or gpos)
+                self._last_drag_global = gpos
+                step_dist = math.hypot(step.x(), step.y())
+                self._drag_distance += step_dist
+                if self._pressed_on_mascot:
+                    self._tilt_target = max(-15.0, min(15.0, self._tilt_target * 0.55 + step.x() * 0.72))
+                    self._tilt_v += max(-4.5, min(4.5, step.x() * 0.22))
+                    vy_pull = max(-0.04, min(0.05, -step.y() * 0.004))
+                    self._squish_target_y = 1.08 + vy_pull
+                    self._squish_target_x = 0.90 - vy_pull * 0.5
+                    if step_dist >= 6.0 and (now - self._drag_trail_ts) >= 0.095:
+                        self._drag_trail_ts = now
+                        self._spawn_particles(
+                            2,
+                            kinds=("star", "pixel"),
+                            y_ratio=0.52,
+                            speed_scale=0.45,
+                            vx_bias=max(-3.0, min(3.0, -step.x() * 0.06)),
+                        )
+                    if abs(step.x()) >= 8:
+                        cur_dir = 1 if step.x() > 0 else -1
+                        if self._shake_last_dir != 0 and cur_dir != self._shake_last_dir:
+                            self._shake_times = [ts for ts in self._shake_times if now - ts <= 1.25]
+                            self._shake_times.append(now)
+                            if len(self._shake_times) >= 4 and now >= self._last_dizzy_ts + 3.8:
+                                self._trigger_dizzy()
+                        self._shake_last_dir = cur_dir
+                self.update()
             return
-        delta = event.globalPosition().toPoint() - self._press_global
-        if not self._dragging and (delta.x() * delta.x() + delta.y() * delta.y()) >= 9:
-            self._dragging = True
-            self._snap_anim.stop()
-        if self._dragging:
-            self.move(self._press_win_pos + delta)
+
+        pos = event.position()
+        mr = self._mascot_rect()
+        on_menu = self._hovered and self._menu_btn_rect().adjusted(-4 * s, -4 * s, 4 * s, 4 * s).contains(pos)
+        on_bubble = self.bubble.visible and self._bubble_rect().contains(pos)
+        on_mascot = mr.contains(pos)
+        if on_menu or on_bubble:
+            self.setCursor(Qt.PointingHandCursor)
+        elif on_mascot:
+            self.setCursor(Qt.OpenHandCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+
+        if on_mascot:
+            if now >= self._dizzy_until:
+                nx = (pos.x() - mr.center().x()) / max(1.0, mr.width() * 0.5)
+                self._tilt_target = max(-4.5, min(4.5, nx * 4.5))
+            if pos.y() <= mr.top() + mr.height() * 0.58:
+                if self._rub_last_x is None or (now - self._rub_last_ts) > 0.65:
+                    self._rub_last_x = pos.x()
+                    self._rub_last_ts = now
+                    self._rub_accum = 0.0
+                    self._rub_reversals = 0
+                    self._rub_last_dir = 0
+                else:
+                    dx = pos.x() - self._rub_last_x
+                    if abs(dx) >= 2.0:
+                        cur_dir = 1 if dx > 0 else -1
+                        if self._rub_last_dir != 0 and cur_dir != self._rub_last_dir:
+                            self._rub_reversals += 1
+                        self._rub_last_dir = cur_dir
+                        self._rub_accum += abs(dx)
+                        self._rub_last_x = pos.x()
+                        self._rub_last_ts = now
+                        if now >= self._dizzy_until:
+                            self._tilt_target = max(-8.0, min(8.0, dx * 0.6))
+                        if self._rub_reversals >= 1 and self._rub_accum >= 28.0 * s:
+                            self._squish_target_x = 1.03
+                            self._squish_target_y = 0.96
+                            if (now - self._rub_heart_ts) >= 0.24:
+                                self._rub_heart_ts = now
+                                self._spawn_particles(
+                                    1,
+                                    kinds=("heart",),
+                                    palette=("#FF8AC4", "#E692F2", "#FFB5DA"),
+                                    y_ratio=0.22,
+                                    speed_scale=0.55,
+                                )
+                        if (
+                            self._rub_reversals >= 2
+                            and self._rub_accum >= 105.0 * s
+                            and now >= self._rub_cooldown_until
+                        ):
+                            self._rub_cooldown_until = now + 4.2
+                            self._rub_accum = 0.0
+                            self._rub_reversals = 0
+                            self._squish_vx += 0.07
+                            self._squish_vy -= 0.09
+                            self._spawn_particles(
+                                6,
+                                kinds=("heart",),
+                                palette=("#FF8AC4", "#E692F2", "#FFB5DA"),
+                                y_ratio=0.22,
+                                speed_scale=0.75,
+                            )
+                            self.sound_player.play(
+                                "release",
+                                sound_set=str(self.cfg.get("sound_set", "meow")),
+                                volume=float(self.cfg.get("volume", 0.6)),
+                                enabled=bool(self.cfg.get("sound_enabled", True)),
+                                custom_press=str(self.cfg.get("custom_press_wav", "")),
+                                custom_release=str(self.cfg.get("custom_release_wav", "")),
+                            )
+                            if not self.bubble.cost_bubble_active:
+                                self._show_interaction_bubble("head_pat", close_ms=4000)
+        else:
+            self._tilt_target = 0.0
+            self._rub_last_x = None
+            self._rub_accum = 0.0
+            self._rub_reversals = 0
+            if not self._pressed_on_mascot:
+                self._squish_target_x = 1.0
+                self._squish_target_y = 1.0
 
     def mouseReleaseEvent(self, event: Any) -> None:
         if event.button() != Qt.LeftButton:
@@ -1388,10 +1700,13 @@ class GeminiCatWidget(QWidget):
         was_mascot = self._pressed_on_mascot
         was_bubble = self._pressed_on_bubble
         self._press_global = None
+        self._last_drag_global = None
         self._press_win_pos = None
         self._dragging = False
         self._pressed_on_mascot = False
         self._pressed_on_bubble = False
+        self._tilt_target = 0.0
+        self.setCursor(Qt.OpenHandCursor if self._mascot_rect().contains(event.position()) else Qt.ArrowCursor)
 
         if was_mascot:
             self._squish_target_x = 1.0
@@ -1407,6 +1722,24 @@ class GeminiCatWidget(QWidget):
 
         if was_dragging:
             self._apply_quarter_zone_snap()
+            if was_mascot:
+                self._squish_vx += 0.13
+                self._squish_vy -= 0.17
+                self._tilt_v *= 0.4
+                self._spawn_particles(6, kinds=("star", "pixel"), y_ratio=0.86, speed_scale=0.65)
+                if time.monotonic() < self._dizzy_until:
+                    self._turn_close_timer.start(3500)
+                elif self._drag_distance >= 45.0:
+                    snapped = (
+                        self.cfg.get("snap_h") in ("left", "right")
+                        or self.cfg.get("snap_v") in ("top", "bottom")
+                    )
+                    self._show_interaction_bubble(
+                        "drag_drop_edge" if snapped else "drag_drop_free",
+                        close_ms=3500,
+                    )
+                elif self.bubble.visible and self._turn_close_timer.isActive():
+                    self._turn_close_timer.start(2500)
         elif was_bubble or was_mascot:
             if was_mascot:
                 now = time.monotonic()
@@ -1417,9 +1750,75 @@ class GeminiCatWidget(QWidget):
                     self._click_times.clear()
                     self.show_party_bubble(combo_count=combo)
                     return
-                self.spawn_party_particles(3)
+                self._spawn_particles(3)
                 self.refresh_all_async()
             self._advance_cycle()
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:
+        if event.button() != Qt.LeftButton:
+            return
+        pos = event.position()
+        s = self._scale()
+        if self._hovered and self._menu_btn_rect().adjusted(-4 * s, -4 * s, 4 * s, 4 * s).contains(pos):
+            return
+        if not self._mascot_rect().contains(pos):
+            return
+        now = time.monotonic()
+        self._click_times = [ts for ts in self._click_times if now - ts <= 2.5]
+        self._click_times.append(now)
+        self._pressed_on_mascot = False
+        self._pressed_on_bubble = False
+        self._press_global = None
+        self._press_win_pos = None
+        if len(self._click_times) >= 5:
+            combo = len(self._click_times)
+            self._click_times.clear()
+            self._trigger_hop(1.15)
+            self.show_party_bubble(combo_count=combo)
+            return
+        self._trigger_hop(1.0)
+        self._tilt_v += random.choice((-5.5, 5.5))
+        self._spawn_particles(8, kinds=("star", "heart", "pixel"))
+        self.sound_player.play(
+            "press",
+            sound_set=str(self.cfg.get("sound_set", "meow")),
+            volume=float(self.cfg.get("volume", 0.6)),
+            enabled=bool(self.cfg.get("sound_enabled", True)),
+            custom_press=str(self.cfg.get("custom_press_wav", "")),
+            custom_release=str(self.cfg.get("custom_release_wav", "")),
+        )
+        if not self.bubble.cost_bubble_active:
+            self._show_interaction_bubble("double_click", close_ms=3500)
+
+    def wheelEvent(self, event: Any) -> None:
+        delta_y = event.angleDelta().y()
+        if delta_y == 0:
+            return
+        pos = event.position()
+        on_mascot = self._mascot_rect().contains(pos)
+        on_bubble = self.bubble.visible and self._bubble_rect().contains(pos)
+        if not (on_mascot or on_bubble):
+            return
+        step = 1 if delta_y > 0 else -1
+        if event.modifiers() & Qt.ControlModifier:
+            new_scale = round(max(0.6, min(2.2, self._scale() + 0.1 * step)), 2)
+            if new_scale != float(self.cfg.get("scale", 1.0)):
+                self.cfg["scale"] = new_scale
+                save_config(self.cfg)
+                self._apply_window_size()
+                self._reposition_to_anchor(animate=False)
+                self._squish_vx += 0.05 * step
+                self._squish_vy += 0.05 * step
+            event.accept()
+            return
+        if self.bubble.visible:
+            self._advance_cycle(step=-step, allow_close=False)
+            self._tilt_v += 2.2 * step
+        elif on_mascot:
+            self._trigger_hop(0.55)
+            self._tilt_v += 3.0 * step
+            self._spawn_particles(2, kinds=("star", "pixel"), speed_scale=0.6)
+        event.accept()
 
     def _apply_quarter_zone_snap(self) -> None:
         l, t, r, b, _ = self._target_bounds()
