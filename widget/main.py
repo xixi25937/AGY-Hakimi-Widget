@@ -135,9 +135,17 @@ from widget.paths import (
     LOGO_PATH,
     PIXEL_MASCOT_GIF,
     PIXEL_MASCOT_PNG,
+    PIXEL_STATES_DIR,
     load_config,
     read_json,
     save_config,
+)
+from widget.pet_states import (
+    choose_patrol_target,
+    hit_zone,
+    load_pixel_manifest,
+    resolve_pixel_state_paths,
+    step_patrol_x,
 )
 from widget.quotes import (
     get_burn_tier,
@@ -250,6 +258,16 @@ class GeminiCatWidget(QWidget):
 
         self._mascot_pixmap = QPixmap()
         self._mascot_movie: QMovie | None = None
+        self._pixel_manifest: dict[str, Any] = load_pixel_manifest(PIXEL_STATES_DIR)
+        self._pixel_movies: dict[str, QMovie] = {}
+        self._anim_state = "idle"
+        self._anim_state_until = 0.0
+        self._next_idle_action_ts = time.monotonic() + random.uniform(12.0, 22.0)
+        self._patrol_offset_x: float | None = None
+        self._patrol_target_x: float | None = None
+        self._patrol_dir = 0
+        self._patrol_last_tick_ts = time.monotonic()
+        self._loaded_patrol = bool(self.cfg.get("patrol_enabled", False))
         self._is_pixel_mascot = False
         self._loaded_mascot_key: tuple[str, str] = ("", "")
         self._loaded_scale = 0.0
@@ -459,19 +477,42 @@ class GeminiCatWidget(QWidget):
         return DEFAULT_MASCOT_PATH, False
 
     def _load_mascot(self) -> None:
-        if self._mascot_movie is not None:
+        if self._mascot_movie is not None and self._mascot_movie not in self._pixel_movies.values():
             self._mascot_movie.stop()
             self._mascot_movie.deleteLater()
-            self._mascot_movie = None
+        for mv in self._pixel_movies.values():
+            mv.stop()
+            mv.deleteLater()
+        self._pixel_movies.clear()
+        self._mascot_movie = None
 
-        target, is_pixel = self._resolve_mascot_path()
-        self._is_pixel_mascot = is_pixel
+        preset = str(self.cfg.get("mascot_preset") or "default")
         self._loaded_mascot_key = (
-            str(self.cfg.get("mascot_preset") or "default"),
+            preset,
             str(self.cfg.get("custom_mascot_path") or "").strip(),
         )
         self._scaled_pm_cache_key = None
         self._scaled_pm_cache = None
+
+        if preset == "pixel_mini":
+            self._pixel_manifest = load_pixel_manifest(PIXEL_STATES_DIR)
+            state_paths = resolve_pixel_state_paths(PIXEL_STATES_DIR)
+            if "idle" in state_paths:
+                self._is_pixel_mascot = True
+                for name, gpath in state_paths.items():
+                    mv = QMovie(str(gpath))
+                    mv.frameChanged.connect(lambda _idx, m=mv: self.update() if m is self._mascot_movie else None)
+                    self._pixel_movies[name] = mv
+                self._anim_state = ""
+                self._set_anim_state("idle")
+                self._mascot_pixmap = self._mascot_movie.currentPixmap() if self._mascot_movie else QPixmap()
+                self.update()
+                return
+
+        target, is_pixel = self._resolve_mascot_path()
+        self._is_pixel_mascot = is_pixel
+        self._anim_state = "idle"
+        self._anim_state_until = 0.0
 
         if target.suffix.lower() == ".gif":
             movie = QMovie(str(target))
@@ -486,6 +527,53 @@ class GeminiCatWidget(QWidget):
                 self._is_pixel_mascot = False
             self._mascot_pixmap = pm
         self.update()
+
+    def _set_anim_state(self, state: str, duration: float = 0.0) -> None:
+        now = time.monotonic()
+        self._anim_state_until = (now + duration) if duration > 0.0 else 0.0
+        if not self._is_pixel_mascot or not self._pixel_movies:
+            self._anim_state = state or "idle"
+            return
+        resolved = state if state in self._pixel_movies else "idle"
+        next_movie = self._pixel_movies[resolved]
+        if next_movie is self._mascot_movie and self._anim_state == resolved:
+            if next_movie.state() != QMovie.Running:
+                next_movie.start()
+            return
+        if self._mascot_movie is not None and self._mascot_movie is not next_movie:
+            self._mascot_movie.stop()
+        next_movie.jumpToFrame(0)
+        next_movie.start()
+        self._mascot_movie = next_movie
+        self._anim_state = resolved
+        self._scaled_pm_cache_key = None
+        self._scaled_pm_cache = None
+        self.update()
+
+    def _toggle_patrol(self, enabled: bool | None = None) -> None:
+        want = (not bool(self.cfg.get("patrol_enabled", False))) if enabled is None else bool(enabled)
+        self.cfg["patrol_enabled"] = want
+        self._loaded_patrol = want
+        save_config(self.cfg)
+        if hasattr(self, "_a_patrol") and self._a_patrol is not None:
+            self._a_patrol.setChecked(want)
+        if self._settings_dlg and self._settings_dlg.isVisible():
+            self._settings_dlg.sync_mascot_controls()
+        if want:
+            l, _, r, _, _ = self._target_bounds()
+            mr = self._mascot_rect()
+            max_off = max(8.0, float(r - l) - mr.width() - 8.0)
+            self._patrol_offset_x = max(8.0, min(max_off, float(self.x() + mr.left() - l)))
+            self._patrol_target_x = None
+            self._patrol_dir = 0
+            self._next_idle_action_ts = time.monotonic() + 1.5
+        else:
+            self._patrol_offset_x = None
+            self._patrol_target_x = None
+            self._patrol_dir = 0
+            if self._anim_state == "move":
+                self._set_anim_state("idle")
+            self._reposition_to_anchor(animate=True)
 
     def set_mascot_preset(self, preset: str) -> None:
         if preset not in ("default", "pixel_mini", "custom"):
@@ -531,6 +619,11 @@ class GeminiCatWidget(QWidget):
         self._a_pixel.setChecked(str(self.cfg.get("mascot_preset") or "default") == "pixel_mini")
         self._a_pixel.triggered.connect(lambda checked: self.set_mascot_preset("pixel_mini" if checked else "default"))
         menu.addAction(self._a_pixel)
+
+        self._a_patrol = QAction("🐾 自主巡逻散步", self, checkable=True)
+        self._a_patrol.setChecked(bool(self.cfg.get("patrol_enabled", False)))
+        self._a_patrol.triggered.connect(lambda checked: self._toggle_patrol(checked))
+        menu.addAction(self._a_patrol)
 
         self._a_follow = QAction("跟随 Antigravity 窗口", self, checkable=True)
         self._a_follow.setChecked(self.cfg.get("follow_mode", "antigravity") == "antigravity")
@@ -645,6 +738,8 @@ class GeminiCatWidget(QWidget):
             "minimized": bool(minimized),
             "follow_mode": mode,
             "mascot_preset": str(self.cfg.get("mascot_preset") or "default"),
+            "anim_state": self._anim_state,
+            "patrol_enabled": bool(self.cfg.get("patrol_enabled", False)),
             "tracked_hwnd": int(self._tracked_hwnd),
             "owner_hwnd": int(real_owner),
             "topmost": bool(is_window_topmost(widget_hwnd)),
@@ -659,7 +754,9 @@ class GeminiCatWidget(QWidget):
         oy = int(self.cfg.get("offset_y", 32))
         mr = self._mascot_rect()
 
-        if snap_h == "left":
+        if self.cfg.get("patrol_enabled", False) and self._patrol_offset_x is not None:
+            mascot_left = max(left + 8.0, min(right - 8.0 - mr.width(), left + float(self._patrol_offset_x)))
+        elif snap_h == "left":
             mascot_left = left + 8.0
         elif snap_h == "right":
             mascot_left = right - 8.0 - mr.width()
@@ -1080,6 +1177,7 @@ class GeminiCatWidget(QWidget):
         self._last_dizzy_ts = now
         self._shake_times.clear()
         self._tilt_v += random.choice((-7.0, 7.0))
+        self._set_anim_state("click_tsundere", duration=3.2)
         self._spawn_particles(8, kinds=("star", "pixel"), y_ratio=0.16, speed_scale=0.8)
         self.sound_player.play(
             "thinking",
@@ -1091,6 +1189,7 @@ class GeminiCatWidget(QWidget):
 
     def show_party_bubble(self, combo_count: int = 0) -> None:
         self._turn_close_timer.stop()
+        self._set_anim_state("click_happy", duration=3.2)
         self.spawn_party_particles(20)
         self._squish_vy -= 0.14
         self._squish_vx += 0.08
@@ -1176,9 +1275,12 @@ class GeminiCatWidget(QWidget):
         if ev == "thinking":
             self._thinking_model = str(payload.get("model") or "")
             self._thinking_until = time.monotonic() + 25.0
+            if self._anim_state == "idle":
+                self._set_anim_state("turn", duration=2.8)
             self.update()
         elif ev == "turn_end":
             self._thinking_until = 0.0
+            self._set_anim_state("click_happy", duration=2.8)
             turn = payload.get("turn")
             self.refresh_all_async()
             if isinstance(turn, dict):
@@ -1215,6 +1317,13 @@ class GeminiCatWidget(QWidget):
                 self.set_mascot_preset(preset)
             else:
                 self.toggle_pixel_mascot()
+        elif cmd == "patrol":
+            enabled = payload.get("enabled") if "enabled" in payload else None
+            self._toggle_patrol(None if enabled is None else bool(enabled))
+        elif cmd == "state":
+            state_name = str(payload.get("state") or "idle").strip()
+            dur = float(payload.get("duration", 2.5) or 0.0)
+            self._set_anim_state(state_name, duration=dur)
         elif cmd == "quit":
             self.quit_app()
 
@@ -1234,8 +1343,64 @@ class GeminiCatWidget(QWidget):
     def _tick_anim(self) -> None:
         self._phase += 0.08
         now = time.monotonic()
+        dt = max(0.0, min(0.1, now - self._patrol_last_tick_ts))
+        self._patrol_last_tick_ts = now
         s = self._scale()
         dirty = False
+
+        # Return timed expression/action clip back to idle
+        if self._anim_state_until > 0.0 and now >= self._anim_state_until and not self._dragging:
+            self._anim_state_until = 0.0
+            self._set_anim_state("idle")
+
+        # Autonomous patrol stroll & idle curious look-around
+        idle_ok = (
+            self.isVisible()
+            and not self._dragging
+            and not self._hovered
+            and not self._menu_open
+            and not self.bubble.visible
+            and now >= self._dizzy_until
+            and now >= self._thinking_until
+        )
+        if idle_ok:
+            if self.cfg.get("patrol_enabled", False):
+                if self._patrol_target_x is not None:
+                    l, t, r, b, minimized = self._target_bounds()
+                    if not minimized:
+                        mr = self._mascot_rect()
+                        max_off = max(8.0, float(r - l) - mr.width() - 8.0)
+                        cur_off = self._patrol_offset_x
+                        if cur_off is None:
+                            cur_off = max(8.0, min(max_off, float(self.x() + mr.left() - l)))
+                        nxt_off, pdir, arrived = step_patrol_x(cur_off, self._patrol_target_x, 68.0 * s, dt)
+                        self._patrol_offset_x = max(8.0, min(max_off, nxt_off))
+                        self._patrol_dir = pdir
+                        if self._anim_state != "move":
+                            self._set_anim_state("move")
+                        target = self._compute_anchor_pos((l, t, r, b))
+                        if target != self.pos():
+                            self.move(target)
+                        dirty = True
+                        if arrived:
+                            self._patrol_target_x = None
+                            self._patrol_dir = 0
+                            self._set_anim_state("turn", duration=2.4)
+                            self._next_idle_action_ts = now + random.uniform(6.0, 13.0)
+                elif self._anim_state == "idle" and now >= self._next_idle_action_ts:
+                    l, _, r, _, minimized = self._target_bounds()
+                    if not minimized:
+                        mr = self._mascot_rect()
+                        max_off = max(8.0, float(r - l) - mr.width() - 8.0)
+                        if self._patrol_offset_x is None:
+                            self._patrol_offset_x = max(8.0, min(max_off, float(self.x() + mr.left() - l)))
+                        self._patrol_target_x = choose_patrol_target(self._patrol_offset_x, 8.0, max_off)
+                        self._set_anim_state("move")
+            elif self._anim_state == "idle" and now >= self._next_idle_action_ts:
+                self._set_anim_state("turn", duration=2.4)
+                self._next_idle_action_ts = now + random.uniform(16.0, 28.0)
+        elif self._patrol_dir != 0 and not self._dragging:
+            self._patrol_dir = 0
 
         # Relax gentle rub squish shortly after mouse stops rubbing
         if (
@@ -1435,7 +1600,12 @@ class GeminiCatWidget(QWidget):
             anchor_x = mr.center().x()
             anchor_y = mr.bottom() + breath_y + self._hop_y + self._drag_lift_y
 
-            flip_x = -1.0 if self._flipped else 1.0
+            draw_flipped = (
+                (self._patrol_dir > 0)
+                if (self._anim_state == "move" and self._patrol_dir != 0)
+                else self._flipped
+            )
+            flip_x = -1.0 if draw_flipped else 1.0
             dpr = self.devicePixelRatioF()
             tw = max(1, int(mr.width() * dpr))
             th = max(1, int(mr.height() * dpr))
@@ -1574,6 +1744,9 @@ class GeminiCatWidget(QWidget):
                 self.setCursor(Qt.ClosedHandCursor)
                 self._last_drag_global = gpos
                 if self._pressed_on_mascot:
+                    self._patrol_target_x = None
+                    self._patrol_dir = 0
+                    self._set_anim_state("drag")
                     self._squish_target_x = 0.90
                     self._squish_target_y = 1.08
                     self._squish_vy += 0.06
@@ -1684,6 +1857,7 @@ class GeminiCatWidget(QWidget):
                             )
                             if not self.bubble.cost_bubble_active:
                                 self._show_interaction_bubble("head_pat", close_ms=4000)
+                            self._set_anim_state("click_shy", duration=3.0)
         else:
             self._tilt_target = 0.0
             self._rub_last_x = None
@@ -1721,6 +1895,14 @@ class GeminiCatWidget(QWidget):
             )
 
         if was_dragging:
+            if was_mascot:
+                self._patrol_target_x = None
+                self._patrol_dir = 0
+                if self.cfg.get("patrol_enabled", False):
+                    l, _, r, _, _ = self._target_bounds()
+                    mr = self._mascot_rect()
+                    max_off = max(8.0, float(r - l) - mr.width() - 8.0)
+                    self._patrol_offset_x = max(8.0, min(max_off, float(self.x() + mr.left() - l)))
             self._apply_quarter_zone_snap()
             if was_mascot:
                 self._squish_vx += 0.13
@@ -1728,8 +1910,10 @@ class GeminiCatWidget(QWidget):
                 self._tilt_v *= 0.4
                 self._spawn_particles(6, kinds=("star", "pixel"), y_ratio=0.86, speed_scale=0.65)
                 if time.monotonic() < self._dizzy_until:
+                    self._set_anim_state("click_tsundere", duration=2.2)
                     self._turn_close_timer.start(3500)
                 elif self._drag_distance >= 45.0:
+                    self._set_anim_state("idle")
                     snapped = (
                         self.cfg.get("snap_h") in ("left", "right")
                         or self.cfg.get("snap_v") in ("top", "bottom")
@@ -1738,8 +1922,10 @@ class GeminiCatWidget(QWidget):
                         "drag_drop_edge" if snapped else "drag_drop_free",
                         close_ms=3500,
                     )
-                elif self.bubble.visible and self._turn_close_timer.isActive():
-                    self._turn_close_timer.start(2500)
+                else:
+                    self._set_anim_state("idle")
+                    if self.bubble.visible and self._turn_close_timer.isActive():
+                        self._turn_close_timer.start(2500)
         elif was_bubble or was_mascot:
             if was_mascot:
                 now = time.monotonic()
@@ -1750,6 +1936,21 @@ class GeminiCatWidget(QWidget):
                     self._click_times.clear()
                     self.show_party_bubble(combo_count=combo)
                     return
+                mr = self._mascot_rect()
+                zone = hit_zone(
+                    event.position().x(),
+                    event.position().y(),
+                    mr.left(),
+                    mr.top(),
+                    mr.width(),
+                    mr.height(),
+                    flipped=self._flipped,
+                    manifest=self._pixel_manifest,
+                )
+                if zone == "head":
+                    self._set_anim_state(random.choice(("click_shy", "click_happy")), duration=2.2)
+                else:
+                    self._set_anim_state("click_tsundere", duration=2.2)
                 self._spawn_particles(3)
                 self.refresh_all_async()
             self._advance_cycle()
@@ -1776,6 +1977,17 @@ class GeminiCatWidget(QWidget):
             self._trigger_hop(1.15)
             self.show_party_bubble(combo_count=combo)
             return
+        mr = self._mascot_rect()
+        zone = hit_zone(
+            pos.x(),
+            pos.y(),
+            mr.left(),
+            mr.top(),
+            mr.width(),
+            mr.height(),
+            flipped=self._flipped,
+            manifest=self._pixel_manifest,
+        )
         self._trigger_hop(1.0)
         self._tilt_v += random.choice((-5.5, 5.5))
         self._spawn_particles(8, kinds=("star", "heart", "pixel"))
@@ -1787,8 +1999,14 @@ class GeminiCatWidget(QWidget):
             custom_press=str(self.cfg.get("custom_press_wav", "")),
             custom_release=str(self.cfg.get("custom_release_wav", "")),
         )
-        if not self.bubble.cost_bubble_active:
-            self._show_interaction_bubble("double_click", close_ms=3500)
+        if zone == "body":
+            self._set_anim_state("click_tsundere", duration=2.2)
+            if not self.bubble.cost_bubble_active:
+                self._show_interaction_bubble("body_poke", close_ms=3500)
+        else:
+            self._set_anim_state("click_happy", duration=2.4)
+            if not self.bubble.cost_bubble_active:
+                self._show_interaction_bubble("double_click", close_ms=3500)
 
     def wheelEvent(self, event: Any) -> None:
         delta_y = event.angleDelta().y()
@@ -1849,6 +2067,10 @@ class GeminiCatWidget(QWidget):
         menu.addAction("🔥 烧额度狂欢！", lambda: self.show_party_bubble(0))
         is_px = str(self.cfg.get("mascot_preset") or "default") == "pixel_mini"
         menu.addAction("👾 切换为经典猫娘" if is_px else "👾 切换为像素迷你哈基米", self.toggle_pixel_mascot)
+        a_patrol = menu.addAction("🐾 自主巡逻散步")
+        a_patrol.setCheckable(True)
+        a_patrol.setChecked(bool(self.cfg.get("patrol_enabled", False)))
+        a_patrol.triggered.connect(lambda checked: self._toggle_patrol(checked))
         menu.addSeparator()
         menu.addAction("🔄 立即刷新数据", self.refresh_all_async)
         menu.addAction("📍 重置位置到右下角", self.reset_position)
@@ -1888,6 +2110,9 @@ class GeminiCatWidget(QWidget):
             self._a_follow.setChecked(self.cfg.get("follow_mode", "antigravity") == "antigravity")
         if hasattr(self, "_a_pixel") and self._a_pixel is not None:
             self._a_pixel.setChecked(str(self.cfg.get("mascot_preset") or "default") == "pixel_mini")
+        want_patrol = bool(self.cfg.get("patrol_enabled", False))
+        if want_patrol != self._loaded_patrol:
+            self._toggle_patrol(want_patrol)
         self._sync_zorder_mode(self._tracked_hwnd)
         new_mascot_key = (
             str(self.cfg.get("mascot_preset") or "default"),
@@ -1907,6 +2132,8 @@ class GeminiCatWidget(QWidget):
         return hasattr(self, "_a_follow") and self._a_follow is not None
 
     def quit_app(self) -> None:
+        for mv in self._pixel_movies.values():
+            mv.stop()
         self._loc_watcher.detach()
         if self._owner_attached_hwnd:
             set_window_owner(int(self.winId()), 0)

@@ -14,6 +14,7 @@ ASSETS_DIR = PLUGIN_ROOT / "assets"
 DEFAULT_MASCOT_PATH = ASSETS_DIR / "gemini-cat.png"
 PIXEL_MASCOT_GIF = ASSETS_DIR / "pixel-hakimi.gif"
 PIXEL_MASCOT_PNG = ASSETS_DIR / "pixel-hakimi.png"
+PIXEL_STATES_DIR = ASSETS_DIR / "pixel-hakimi"
 LOGO_PATH = ASSETS_DIR / "logo.png"
 SOUNDS_DIR = ASSETS_DIR / "sounds"
 
@@ -64,6 +65,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "quote_categories": list(ALL_QUOTE_CATEGORIES),
     "mascot_preset": "default",  # "default" | "pixel_mini" | "custom"
     "custom_mascot_path": "",
+    "patrol_enabled": False,
     "agy_quota_enabled": True,
     "hotkey_enabled": True,
     "currency": "CNY",  # "CNY" | "USD"

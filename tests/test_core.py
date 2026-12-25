@@ -19,7 +19,7 @@ if str(ROOT) not in sys.path:
 
 from PIL import Image
 
-from widget import ledger, paths, quotes, sounds, win_follow
+from widget import ledger, paths, pet_states, quotes, sounds, win_follow
 
 
 class TestAssets(unittest.TestCase):
@@ -64,6 +64,43 @@ class TestAssets(unittest.TestCase):
                 gif.seek(i)
                 frame = gif.convert("RGBA")
                 self.assertEqual(frame.getpixel((0, 0))[3], 0, f"gif frame {i} corner not transparent")
+
+    def test_pixel_hakimi_state_pack(self) -> None:
+        sdir = ROOT / "assets" / "pixel-hakimi"
+        mf_path = sdir / "manifest.json"
+        self.assertTrue(mf_path.is_file(), "assets/pixel-hakimi/manifest.json missing")
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        for state in pet_states.PIXEL_STATE_NAMES:
+            self.assertIn(state, mf.get("states", {}), f"missing state {state} in manifest")
+            gpath = sdir / mf["states"][state]
+            self.assertTrue(gpath.is_file(), f"missing state gif: {gpath}")
+            with Image.open(gpath) as gif:
+                self.assertEqual(gif.size, (256, 256), f"{state} size mismatch")
+                self.assertGreaterEqual(getattr(gif, "n_frames", 1), 4, f"{state} too few frames")
+                for i in range(gif.n_frames):
+                    gif.seek(i)
+                    frame = gif.convert("RGBA")
+                    self.assertEqual(frame.getpixel((0, 0))[3], 0, f"{state} frame {i} corner not transparent")
+
+
+class TestPetStates(unittest.TestCase):
+    def test_manifest_hit_zone_and_patrol(self) -> None:
+        mf = pet_states.load_pixel_manifest(ROOT / "assets" / "pixel-hakimi")
+        self.assertEqual(mf["canvas"], [256, 256])
+        self.assertEqual(pet_states.hit_zone(100, 60, 0, 0, 148, 148, False, mf), "head")
+        self.assertEqual(pet_states.hit_zone(74, 120, 0, 0, 148, 148, True, mf), "body")
+        self.assertEqual(pet_states.hit_zone(-5, 60, 0, 0, 148, 148, False, mf), "none")
+        tgt = pet_states.choose_patrol_target(200.0, 8.0, 700.0)
+        self.assertTrue(8.0 <= tgt <= 700.0)
+        self.assertGreaterEqual(abs(tgt - 200.0), 90.0)
+        nx, pdir, arrived = pet_states.step_patrol_x(100.0, 200.0, 100.0, 0.25)
+        self.assertAlmostEqual(nx, 125.0)
+        self.assertEqual(pdir, 1)
+        self.assertFalse(arrived)
+        nx2, pdir2, arrived2 = pet_states.step_patrol_x(195.0, 200.0, 100.0, 0.25)
+        self.assertAlmostEqual(nx2, 200.0)
+        self.assertEqual(pdir2, 1)
+        self.assertTrue(arrived2)
 
 
 class TestQuotes(unittest.TestCase):
@@ -375,6 +412,7 @@ class TestHeadlessGUI(unittest.TestCase):
             "assert not w._turn_close_timer.isActive(), 'timer was not cancelled by show_today_stat'; "
             "w.set_mascot_preset('pixel_mini'); "
             "assert w._is_pixel_mascot is True and w._mascot_movie is not None; "
+            "assert len(w._pixel_movies) == 7, f'expected 7 pixel states, got {len(w._pixel_movies)}'; "
             "w.set_mascot_preset('default'); "
             "assert w._is_pixel_mascot is False; "
             "w.show_party_bubble(combo_count=5); "
@@ -404,12 +442,15 @@ class TestHeadlessGUI(unittest.TestCase):
             "import widget.quotes as wq; "
             "w.cfg['sound_enabled'] = False; "
             "w.cfg['bubble_enabled'] = True; "
+            "w.set_mascot_preset('pixel_mini'); "
             "mr = w._mascot_rect(); "
             "mc = mr.center(); "
             "g0 = w.mapToGlobal(mc.toPoint()); "
             "w.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, mc, QPointF(g0), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)); "
             "assert w._pressed_on_mascot is True; "
-            "[w.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, mc, QPointF(g0.x() + dx, g0.y()), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)) for dx in (25, -25, 25, -25, 25, -25)]; "
+            "w.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, mc, QPointF(g0.x() + 25, g0.y()), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)); "
+            "assert w._anim_state == 'drag', f'expected drag state, got {w._anim_state}'; "
+            "[w.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, mc, QPointF(g0.x() + dx, g0.y()), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)) for dx in (-25, 25, -25, 25, -25)]; "
             "assert w._dragging is True; "
             "assert w._dizzy_until > time.monotonic(), 'shake did not trigger dizzy'; "
             "assert w.bubble.quote_text in wq.DRAG_DIZZY_QUOTES, f'unexpected dizzy quote: {w.bubble.quote_text}'; "
@@ -423,11 +464,27 @@ class TestHeadlessGUI(unittest.TestCase):
             "[w.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, QPointF(mc.x() + off, head_y), QPointF(w.mapToGlobal(QPoint(int(mc.x() + off), int(head_y)))), Qt.NoButton, Qt.NoButton, Qt.NoModifier)) for off in (-30, 30, -30, 30, -30)]; "
             "assert any(pt['kind'] == 'heart' for pt in w._particles), 'head pat spawned no hearts'; "
             "assert w.bubble.quote_text in wq.HEAD_PAT_QUOTES, f'unexpected head pat quote: {w.bubble.quote_text}'; "
+            "assert w._anim_state == 'click_shy', f'expected click_shy, got {w._anim_state}'; "
             "w._click_times.clear(); w.bubble.cost_bubble_active = False; "
             "w.mouseDoubleClickEvent(QMouseEvent(QEvent.Type.MouseButtonDblClick, mc, QPointF(g0), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)); "
             "assert w._hop_vy < 0.0 and len(w._click_times) == 1; "
             "assert w.bubble.quote_text in wq.DOUBLE_CLICK_QUOTES; "
+            "assert w._anim_state == 'click_happy', f'expected click_happy, got {w._anim_state}'; "
+            "body_pt = QPointF(mc.x(), mr.top() + mr.height() * 0.80); "
+            "w.mouseDoubleClickEvent(QMouseEvent(QEvent.Type.MouseButtonDblClick, body_pt, QPointF(w.mapToGlobal(body_pt.toPoint())), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)); "
+            "assert w._anim_state == 'click_tsundere', f'expected click_tsundere, got {w._anim_state}'; "
+            "assert w.bubble.quote_text in wq.BODY_POKE_QUOTES; "
             "[w._tick_anim() for _ in range(30)]; "
+            "assert w._hop_y == 0.0 and w._hop_vy == 0.0, f'hop did not land: {w._hop_y} {w._hop_vy}'; "
+            "w._on_command('state', {'state': 'turn', 'duration': 2.0}); "
+            "assert w._anim_state == 'turn' and w.grab().size() == w.size(); "
+            "w.show(); w._hovered = False; w.bubble.visible = False; w._dizzy_until = 0.0; w._thinking_until = 0.0; "
+            "w._toggle_patrol(True); w._anim_state = 'idle'; w._anim_state_until = 0.0; w._next_idle_action_ts = 0.0; "
+            "old_off = w._patrol_offset_x; "
+            "w._patrol_last_tick_ts = time.monotonic() - 0.05; w._tick_anim(); "
+            "w._patrol_last_tick_ts = time.monotonic() - 0.05; w._tick_anim(); "
+            "assert w._anim_state == 'move' and w._patrol_offset_x != old_off, f'patrol did not walk: {w._anim_state} {old_off} -> {w._patrol_offset_x}'; "
+            "w._toggle_patrol(False); "
             "assert w._hop_y == 0.0 and w._hop_vy == 0.0, f'hop did not land: {w._hop_y} {w._hop_vy}'; "
             "old_scale = w._scale(); "
             "w.wheelEvent(QWheelEvent(mc, QPointF(g0), QPoint(0, 0), QPoint(0, 120), Qt.NoButton, Qt.ControlModifier, Qt.NoScrollPhase, False)); "

@@ -258,6 +258,14 @@ DOUBLE_CLICK_QUOTES: list[str] = [
     "嘿咻！抓不到本小姐的尾巴吧~",
 ]
 
+BODY_POKE_QUOTES: list[str] = [
+    "喂！别乱戳本小姐的星空裙子啦！",
+    "再戳肚子我就要对着终端哈气了哦！嘶——",
+    "笨蛋人类，摸头可以，乱戳腰不行喵！",
+    "痒、痒死了啦！快把光标拿开！",
+    "哼！戳一下收十条小鱼干，记账了哦！",
+]
+
 INTERACTION_QUOTES: dict[str, list[str]] = {
     "drag_pickup": DRAG_PICKUP_QUOTES,
     "drag_dizzy": DRAG_DIZZY_QUOTES,
@@ -265,6 +273,7 @@ INTERACTION_QUOTES: dict[str, list[str]] = {
     "drag_drop_free": DRAG_DROP_FREE_QUOTES,
     "head_pat": HEAD_PAT_QUOTES,
     "double_click": DOUBLE_CLICK_QUOTES,
+    "body_poke": BODY_POKE_QUOTES,
 }
 
 

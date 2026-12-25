@@ -8,7 +8,7 @@
 
 ## 主要功能
 
-- **专属猫娘角色**：默认内置透明背景 Q 版星芒猫娘素材（边缘 BFS 泛洪抠图，完整保留瞳孔高光与耳毛），以及 **32×32 动态像素风迷你哈基米**（`assets/pixel-hakimi.gif` / `assets/pixel-hakimi.png`，含眨眼、摇尾、闪烁星芒动画与最近邻锐利渲染）；支持一键切换或导入自定义 PNG / GIF 动图。
+- **专属猫娘角色**：默认内置透明背景 Q 版星芒猫娘素材（边缘 BFS 泛洪抠图，完整保留瞳孔高光与耳毛），以及 **7 动作动态像素风迷你哈基米**（`assets/pixel-hakimi/` 含待机眨眼、拖拽悬空踢腿、巡逻走动、东张西望、傲娇生气、开心欢呼、害羞脸红，及 `assets/pixel-hakimi.gif` 回退单图，最近邻锐利渲染）；支持一键切换、可选自主巡逻散步或导入自定义 PNG / GIF 动图。
 - **烧额度狂欢模式 & 5 连戳彩蛋**：右键菜单、托盘菜单或 `POST /party` 可触发「烧额度狂欢」，根据今日真实 Token 消耗展示 5 档燃烧段位并爆出星芒/爱心/像素粒子雨；2.5 秒内连戳猫娘 5 次也会触发专属连击彩蛋。
 - **拖拽四分之一区吸附 & 左吸附水平翻转**：松手自动贴边（左上 / 右上 / 左下 / 右下或自由位置），贴左边时角色自动水平镜像翻转、气泡与尾巴同步切换方向且文字保持正向。
 - **跟随 Antigravity 前台窗口**：默认仅在 `Antigravity.exe` 处于前台（或操作挂件 / 设置面板）时显示，切到其他软件或最小化时自动隐藏；也可在设置里切换为“独立桌面常驻模式”。
@@ -60,8 +60,9 @@ powershell -ExecutionPolicy Bypass -File .\安装到AGY插件.ps1
 | --- | --- |
 | 左键点击猫娘 / 气泡 | 循环切换：`今日用量`（数字滚动）→ `最近一轮` → `额度 / API 余额` → `随机语录` → 收起（2.5 秒内连戳猫娘 5 次触发狂欢彩蛋） |
 | 拖拽 / 摇晃猫娘 | 拎起拉长随手势摆动、快拖洒星光粒子；松手自动四分之一区吸附并弹跳落地（贴左缘自动镜像翻转）；左右快摇触发转晕冒星星彩蛋 |
-| 悬停来回摸头 | 轻柔晃头并冒出粉色像素爱心，持续顺毛会触发害羞回应 |
-| 双击猫娘 | 欢快原地起跳并撒花回应（也计入 5 连戳狂欢彩蛋） |
+| 悬停来回摸头 | 轻柔晃头并冒出粉色像素爱心，持续顺毛会切换到害羞表情并触发回应 |
+| 双击猫娘（头 / 身分区） | 双击头部欢快原地起跳（开心表情），双击身体触发傲娇生气回应（均计入 5 连戳狂欢彩蛋） |
+| 自主巡逻散步（可选） | 在设置、右键菜单或托盘勾选后，猫娘会沿窗口 / 桌面底边自动走动并停下来东张西望 |
 | 滚轮 / `Ctrl + 滚轮` | 气泡打开时滚轮前后切换卡片，收起时在猫娘上轻跳；`Ctrl + 滚轮` 快速缩放（0.6×–2.2×） |
 | 悬停右上角 `⋯` 或右键菜单 | 打开 5 页设置与账本面板 |
 | `Alt + Shift + G` | 全局显示 / 隐藏挂件 |
@@ -73,10 +74,11 @@ powershell -ExecutionPolicy Bypass -File .\安装到AGY插件.ps1
 
 ```powershell
 python scripts/prepare_assets.py <你的原图路径.png>
-python scripts/draw_pixel_hakimi.py
+python scripts/draw_pixel_hakimi.py <你的像素源图>
+python scripts/build_pixel_states.py --ref <源图> --idle-blink <眨眼图> --drag-pair <拖拽双帧> --move-pair <走路双帧> --turn-pair <张望双帧> --click-tsundere <傲娇图> --click-happy <开心图> --click-shy <害羞图>
 ```
 
-（`prepare_assets.py` 也支持通过环境变量 `MASCOT_SRC` 指定源图，不传参数时仅重新合成音效；`draw_pixel_hakimi.py` 用于重建 `assets/pixel-hakimi.png` 与 `assets/pixel-hakimi.gif`。）
+（`prepare_assets.py` 也支持通过环境变量 `MASCOT_SRC` 指定源图，不传参数时仅重新合成音效；`draw_pixel_hakimi.py` 用于重建单图版 `assets/pixel-hakimi.png` / `.gif`，`build_pixel_states.py` 用于构建 7 动作 GIF 状态包 `assets/pixel-hakimi/`。）
 
 ## 运行测试
 

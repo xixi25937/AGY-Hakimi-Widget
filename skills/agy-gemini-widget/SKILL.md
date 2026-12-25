@@ -20,6 +20,8 @@ On Windows PowerShell:
 - Pop a random Gemini persona quote: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/quote`
 - Trigger Quota Burn Party mode (sparkles + burn tier bubble): `Invoke-RestMethod -Method Post http://127.0.0.1:19487/party`
 - Switch mascot skin (`"pixel_mini"` | `"default"` | `"custom"`, omit body to toggle pixel mini): `Invoke-RestMethod -Method Post -ContentType 'application/json' -Body '{"preset":"pixel_mini"}' http://127.0.0.1:19487/mascot`
+- Toggle autonomous patrol walking (`true` | `false`, omit body to toggle): `Invoke-RestMethod -Method Post -ContentType 'application/json' -Body '{"enabled":true}' http://127.0.0.1:19487/patrol`
+- Play a pixel Hajimi animation state (`"idle"` | `"drag"` | `"move"` | `"turn"` | `"click_tsundere"` | `"click_happy"` | `"click_shy"`): `Invoke-RestMethod -Method Post -ContentType 'application/json' -Body '{"state":"click_happy","duration":2.5}' http://127.0.0.1:19487/state`
 - Stop widget: `Invoke-RestMethod -Method Post http://127.0.0.1:19487/quit`
 
 If the widget is not running yet, launch it with:

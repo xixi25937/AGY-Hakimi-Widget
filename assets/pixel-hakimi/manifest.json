@@ -1,0 +1,28 @@
+{
+  "canvas": [
+    256,
+    256
+  ],
+  "head_box": [
+    52,
+    20,
+    204,
+    148
+  ],
+  "body_box": [
+    60,
+    148,
+    196,
+    250
+  ],
+  "states": {
+    "idle": "idle.gif",
+    "drag": "drag.gif",
+    "move": "move.gif",
+    "turn": "turn.gif",
+    "click_tsundere": "click_tsundere.gif",
+    "click_happy": "click_happy.gif",
+    "click_shy": "click_shy.gif"
+  },
+  "move_stride_px": 140
+}
