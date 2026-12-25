@@ -19,7 +19,7 @@ if str(ROOT) not in sys.path:
 
 from PIL import Image
 
-from widget import ledger, paths, pet_states, quotes, sounds, win_follow
+from widget import ledger, media_watch, paths, pet_states, quotes, sounds, win_follow
 
 
 class TestAssets(unittest.TestCase):
@@ -101,6 +101,40 @@ class TestPetStates(unittest.TestCase):
         self.assertAlmostEqual(nx2, 200.0)
         self.assertEqual(pdir2, 1)
         self.assertTrue(arrived2)
+        tx, ty = pet_states.choose_patrol_target_2d(400.0, 300.0, 8.0, 1200.0, 42.0, 800.0)
+        self.assertTrue(8.0 <= tx <= 1200.0 and 42.0 <= ty <= 800.0)
+        self.assertGreaterEqual((tx - 400.0) ** 2 + (ty - 300.0) ** 2, 160.0 ** 2)
+        sx, sy, sdir, sarr = pet_states.step_patrol_2d(100.0, 100.0, 130.0, 140.0, 100.0, 0.25)
+        self.assertAlmostEqual(sx, 115.0)
+        self.assertAlmostEqual(sy, 120.0)
+        self.assertEqual(sdir, 1)
+        self.assertFalse(sarr)
+        sx2, sy2, sdir2, sarr2 = pet_states.step_patrol_2d(125.0, 136.0, 130.0, 140.0, 100.0, 0.25)
+        self.assertAlmostEqual(sx2, 130.0)
+        self.assertAlmostEqual(sy2, 140.0)
+        self.assertEqual(sdir2, 1)
+        self.assertTrue(sarr2)
+
+
+class TestMediaWatch(unittest.TestCase):
+    def test_app_mapping_scoring_and_listen_spot(self) -> None:
+        self.assertIn("msedge.exe", media_watch.app_id_to_process_names("MSEdge"))
+        self.assertIn("cloudmusic.exe", media_watch.app_id_to_process_names("NetEaseCloudMusic"))
+        pip_sc = media_watch.score_music_window(
+            "msedge.exe", "画中画", (22, 74, 656, 431), (1536, 912), ("msedge.exe",), "Live in live"
+        )
+        self.assertGreaterEqual(pip_sc, 100)
+        full_sc = media_watch.score_music_window(
+            "msedge.exe", "Bilibili", (0, 0, 1536, 912), (1536, 912), ("msedge.exe",), "Live in live"
+        )
+        self.assertEqual(full_sc, 0)
+        ox_r, oy_r, flip_r = media_watch.compute_listen_spot((22, 74, 656, 431), (0, 0, 1536, 912), 148, 148)
+        self.assertGreaterEqual(ox_r, 648)
+        self.assertFalse(flip_r)
+        self.assertTrue(42.0 <= oy_r <= 912 - 148)
+        ox_l, _oy_l, flip_l = media_watch.compute_listen_spot((900, 100, 1520, 450), (0, 0, 1536, 912), 148, 148)
+        self.assertLessEqual(ox_l + 148, 908)
+        self.assertTrue(flip_l)
 
 
 class TestQuotes(unittest.TestCase):
@@ -395,24 +429,40 @@ class TestHeadlessGUI(unittest.TestCase):
             "app = QApplication([]); "
             "import widget.main as wm; "
             "wm.save_config = lambda _c: None; "
-            "w = GeminiCatWidget(start_server=False, register_hotkey=False); "
+            "w = GeminiCatWidget(start_server=False, register_hotkey=False, start_media_watch=False); "
             "w.cfg['snap_h'] = 'left'; w._flipped = True; "
             "lp = w._compute_anchor_pos((20, 10, 700, 500)); "
             "assert abs((lp.x() + w._mascot_rect().left()) - 28) <= 2, f'left align off: {lp} {w._mascot_rect()}'; "
             "w.cfg['snap_h'] = 'right'; w._flipped = False; "
             "rp = w._compute_anchor_pos((20, 10, 700, 500)); "
             "assert abs((rp.x() + w._mascot_rect().right()) - 692) <= 2, f'right align off: {rp} {w._mascot_rect()}'; "
+            "w.cfg['turn_bubble_close_sec'] = 6; "
             "w.show_today_stat(animate_roll=False); "
+            "assert w._turn_close_timer.isActive(), 'today stat did not arm auto-close'; "
+            "w.show_today_stat(animate_roll=False, arm_close=False); "
+            "assert w._turn_close_timer.isActive(), 'arm_close=False stopped active timer'; "
+            "w._turn_close_timer.stop(); "
+            "w.show_today_stat(animate_roll=False, arm_close=False); "
+            "assert not w._turn_close_timer.isActive(), 'arm_close=False re-armed stopped timer'; "
+            "w.show_last_turn_stat(); "
+            "assert w._turn_close_timer.isActive(), 'last turn stat did not arm auto-close'; "
+            "w.show_quota_or_api(); "
+            "assert w._turn_close_timer.isActive(), 'quota stat did not arm auto-close'; "
             "w.show_random_quote(); "
+            "assert w._turn_close_timer.isActive(), 'random quote did not arm auto-close'; "
             "assert w.bubble.badge == '', f'unexpected badge: {w.bubble.badge}'; "
+            "w._on_turn_bubble_timeout(); "
+            "assert not w.bubble.visible and w._cycle_idx == -1, 'bubble timeout did not close'; "
             "w.show_turn_end_bubble({'total_tokens': 5000, 'input_tokens': 4000, 'cache_read_tokens': 1000, 'est_usd': 0.01, 'model': 'gemini-4-neon-high'}); "
+            "w.cfg['turn_bubble_close_sec'] = 0; "
             "w.show_welcome_bubble('hi'); "
             "assert w._turn_close_timer.isActive(); "
             "w.show_today_stat(animate_roll=False); "
-            "assert not w._turn_close_timer.isActive(), 'timer was not cancelled by show_today_stat'; "
+            "assert not w._turn_close_timer.isActive(), 'timer was not cancelled when turn_bubble_close_sec=0'; "
+            "w.cfg['turn_bubble_close_sec'] = 6; "
             "w.set_mascot_preset('pixel_mini'); "
             "assert w._is_pixel_mascot is True and w._mascot_movie is not None; "
-            "assert len(w._pixel_movies) == 7, f'expected 7 pixel states, got {len(w._pixel_movies)}'; "
+            "assert len(w._pixel_movies) == 8, f'expected 8 pixel states, got {len(w._pixel_movies)}'; "
             "w.set_mascot_preset('default'); "
             "assert w._is_pixel_mascot is False; "
             "w.show_party_bubble(combo_count=5); "
@@ -479,12 +529,39 @@ class TestHeadlessGUI(unittest.TestCase):
             "w._on_command('state', {'state': 'turn', 'duration': 2.0}); "
             "assert w._anim_state == 'turn' and w.grab().size() == w.size(); "
             "w.show(); w._hovered = False; w.bubble.visible = False; w._dizzy_until = 0.0; w._thinking_until = 0.0; "
-            "w._toggle_patrol(True); w._anim_state = 'idle'; w._anim_state_until = 0.0; w._next_idle_action_ts = 0.0; "
-            "old_off = w._patrol_offset_x; "
-            "w._patrol_last_tick_ts = time.monotonic() - 0.05; w._tick_anim(); "
-            "w._patrol_last_tick_ts = time.monotonic() - 0.05; w._tick_anim(); "
-            "assert w._anim_state == 'move' and w._patrol_offset_x != old_off, f'patrol did not walk: {w._anim_state} {old_off} -> {w._patrol_offset_x}'; "
+            "w.cfg['follow_mode'] = 'desktop'; "
+            "w._toggle_patrol(True); "
+            "assert w._anim_state == 'move', f'expected immediate move on patrol enable, got {w._anim_state}'; "
+            "old_off = (w._patrol_offset_x, w._patrol_offset_y); "
+            "w._patrol_last_tick_ts = time.monotonic() - 0.08; w._tick_anim(); "
+            "w._patrol_last_tick_ts = time.monotonic() - 0.08; w._tick_anim(); "
+            "assert w._anim_state == 'move' and (w._patrol_offset_x != old_off[0] or w._patrol_offset_y != old_off[1]), f'2d patrol did not move: {old_off} -> {(w._patrol_offset_x, w._patrol_offset_y)}'; "
+            "w._hovered = True; w._tick_anim(); "
+            "assert w._anim_state == 'idle', f'hover did not pause move state: {w._anim_state}'; "
+            "w._hovered = False; "
+            "w.reset_position(); "
+            "assert w._patrol_offset_x is None and w._patrol_offset_y is None; "
             "w._toggle_patrol(False); "
+            "w.cfg['music_react_enabled'] = True; w.cfg['follow_mode'] = 'desktop'; w._music_reapproach_after = 0.0; "
+            "w._hovered = False; w.bubble.visible = False; w._particles.clear(); "
+            "w._on_media_updated({'playing': True, 'app': 'MSEdge', 'title': 'Test Song', 'artist': 'Artist', 'window': {'hwnd': 1, 'title': '画中画', 'proc': 'msedge.exe', 'rect': [22, 74, 656, 431]}}); "
+            "w._toggle_patrol(True); w.bubble.visible = False; w._patrol_offset_x = 1200.0; w._patrol_offset_y = 600.0; "
+            "w._patrol_last_tick_ts = time.monotonic() - 0.08; w._tick_anim(); "
+            "assert w._anim_state == 'move' and w._patrol_offset_x < 1200.0, f'did not walk toward music: {w._anim_state} {w._patrol_offset_x}'; "
+            "import widget.media_watch as mw; "
+            "tx, ty, _ = mw.compute_listen_spot([22, 74, 656, 431], w._target_bounds()[:4], w._mascot_rect().width(), w._mascot_rect().height()); "
+            "w._patrol_offset_x = tx; w._patrol_offset_y = ty; w.bubble.visible = False; "
+            "w._music_note_ts = 0.0; w._tick_anim(); "
+            "assert w._anim_state == 'listen', f'did not enter listen on arrival: {w._anim_state}'; "
+            "assert any(pt['kind'] == 'note' for pt in w._particles), 'listen spawned no music note particle'; "
+            "assert w.grab().size() == w.size(); "
+            "w._on_media_updated({'playing': False, 'app': '', 'title': '', 'artist': '', 'window': None}); "
+            "assert w._anim_state == 'idle', f'did not stop listening: {w._anim_state}'; "
+            "w._toggle_patrol(False); w.bubble.visible = True; w.bubble.cost_bubble_active = False; w._anim_state = 'idle'; w._anim_state_until = 0.0; "
+            "w._on_media_updated({'playing': True, 'app': 'MSEdge', 'title': 'Stay Song', 'artist': '', 'window': None}); "
+            "w._tick_anim(); "
+            "assert w._anim_state == 'listen', f'did not listen in place with open bubble when patrol off: {w._anim_state}'; "
+            "w._on_media_updated({'playing': False, 'app': '', 'title': '', 'artist': '', 'window': None}); "
             "assert w._hop_y == 0.0 and w._hop_vy == 0.0, f'hop did not land: {w._hop_y} {w._hop_vy}'; "
             "old_scale = w._scale(); "
             "w.wheelEvent(QWheelEvent(mc, QPointF(g0), QPoint(0, 0), QPoint(0, 120), Qt.NoButton, Qt.ControlModifier, Qt.NoScrollPhase, False)); "

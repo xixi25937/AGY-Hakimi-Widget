@@ -355,6 +355,12 @@ class SettingsDialog(QDialog):
                 self.chk_patrol.blockSignals(True)
                 self.chk_patrol.setChecked(want_patrol)
                 self.chk_patrol.blockSignals(False)
+        if hasattr(self, "chk_music_react"):
+            want_music = bool(self.cfg.get("music_react_enabled", True))
+            if self.chk_music_react.isChecked() != want_music:
+                self.chk_music_react.blockSignals(True)
+                self.chk_music_react.setChecked(want_music)
+                self.chk_music_react.blockSignals(False)
         if hasattr(self, "mascot_path_lbl"):
             preset = str(self.cfg.get("mascot_preset") or "default")
             if preset == "pixel_mini":
@@ -409,10 +415,15 @@ class SettingsDialog(QDialog):
         self.cmb_follow.currentIndexChanged.connect(self._on_follow_changed)
         fform.addRow("显示模式:", self.cmb_follow)
 
-        self.chk_patrol = QCheckBox("开启自主巡逻散步（在窗口 / 桌面底边走动与东张西望）")
+        self.chk_patrol = QCheckBox("开启自主巡逻散步（桌面模式全屏自由漫步，跟随模式沿窗底散步）")
         self.chk_patrol.setChecked(bool(self.cfg.get("patrol_enabled", False)))
         self.chk_patrol.toggled.connect(lambda v: (self.cfg.__setitem__("patrol_enabled", v), self._emit_save()))
         fform.addRow("", self.chk_patrol)
+
+        self.chk_music_react = QCheckBox("感知播放音乐（巡逻时凑到放歌小窗旁，未巡逻则原地听歌）")
+        self.chk_music_react.setChecked(bool(self.cfg.get("music_react_enabled", True)))
+        self.chk_music_react.toggled.connect(lambda v: (self.cfg.__setitem__("music_react_enabled", v), self._emit_save()))
+        fform.addRow("", self.chk_music_react)
 
         btn_reset_pos = QPushButton("重置到右下角默认位置")
         btn_reset_pos.setObjectName("secondary")

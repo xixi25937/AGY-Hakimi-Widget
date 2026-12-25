@@ -66,6 +66,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "mascot_preset": "default",  # "default" | "pixel_mini" | "custom"
     "custom_mascot_path": "",
     "patrol_enabled": False,
+    "music_react_enabled": True,
     "agy_quota_enabled": True,
     "hotkey_enabled": True,
     "currency": "CNY",  # "CNY" | "USD"

@@ -266,6 +266,20 @@ BODY_POKE_QUOTES: list[str] = [
     "哼！戳一下收十条小鱼干，记账了哦！",
 ]
 
+MUSIC_LISTEN_NEAR_QUOTES: list[str] = [
+    "♪ 这首歌好好听！凑过来一起听喵~",
+    "♫ 发现放歌小窗！本小姐贴贴蹭听一下✦",
+    "♪ 戴上星芒耳机，蹲在小窗旁边跟着摇摆~",
+    "♫ 音乐一响，本喵自动吸附过来打节拍啦！",
+]
+
+MUSIC_LISTEN_STAY_QUOTES: list[str] = [
+    "♪ 戴上耳机原地听歌，跟着节奏晃晃猫耳~",
+    "♫ 好听喵~ 边听歌边陪你写代码效率翻倍✦",
+    "♪ 原地进入听歌模式，今天也是有 BGM 的一天~",
+    "♫ 滴——检测到好听的旋律，猫尾已开启节拍同步！",
+]
+
 INTERACTION_QUOTES: dict[str, list[str]] = {
     "drag_pickup": DRAG_PICKUP_QUOTES,
     "drag_dizzy": DRAG_DIZZY_QUOTES,
@@ -274,6 +288,8 @@ INTERACTION_QUOTES: dict[str, list[str]] = {
     "head_pat": HEAD_PAT_QUOTES,
     "double_click": DOUBLE_CLICK_QUOTES,
     "body_poke": BODY_POKE_QUOTES,
+    "music_near": MUSIC_LISTEN_NEAR_QUOTES,
+    "music_stay": MUSIC_LISTEN_STAY_QUOTES,
 }
 
 

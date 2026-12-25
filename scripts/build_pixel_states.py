@@ -44,6 +44,7 @@ MANIFEST_TEMPLATE = {
         "click_tsundere": "click_tsundere.gif",
         "click_happy": "click_happy.gif",
         "click_shy": "click_shy.gif",
+        "listen": "listen.gif",
     },
     "move_stride_px": 140,
 }
@@ -192,6 +193,134 @@ def write_states_sheet(state_samples: list[tuple[str, list[Image.Image]]], sheet
     sheet.save(sheet_path, "PNG")
 
 
+def _draw_pixel_earcups(img: Image.Image, glow_bright: bool = False) -> Image.Image:
+    """Composite crisp 4px-grid lavender-purple starry pixel headphones onto both temples."""
+    out = img.copy()
+    draw = ImageDraw.Draw(out)
+    u = 4
+    outline = (59, 45, 122, 255)      # #3B2D7A
+    shell = (255, 122, 198, 255)      # #FF7AC6 vivid pink-magenta for pop vs purple hair
+    shell_dark = (204, 68, 152, 255)
+    cushion = (255, 212, 238, 255)
+    hi = (255, 255, 255, 255)
+    star = (255, 240, 130, 255) if glow_bright else (255, 224, 92, 255)
+
+    def _px(x0: int, y0: int, col: tuple[int, int, int, int]) -> None:
+        draw.rectangle((x0, y0, x0 + u - 1, y0 + u - 1), fill=col)
+
+    # Plump rounded studio earcups facing inward toward her cheeks (no hanging stems)
+    pattern = [
+        "..OOOO..",
+        ".OSSSSO.",
+        "OSHSSCCO",
+        "OSS*SSCO",
+        "OS***CCO",
+        "OSS*SSCO",
+        "OSDSSCCO",
+        "OSDSSCCO",
+        ".OSSSSO.",
+        "..OOOO..",
+    ]
+    cmap = {
+        "O": outline,
+        "S": shell,
+        "D": shell_dark,
+        "C": cushion,
+        "H": hi,
+        "*": star,
+    }
+    base_y = 112
+    for row_idx, row in enumerate(pattern):
+        for col_idx, ch in enumerate(row):
+            if ch == ".":
+                continue
+            col = cmap[ch]
+            _px(44 + col_idx * u, base_y + row_idx * u, col)
+            _px(184 + (len(row) - 1 - col_idx) * u, base_y + row_idx * u, col)
+    # Soft slim top arch segments behind ears (skips right star hairpin & ahoge)
+    for x, y in ((56, 108), (60, 104), (60, 100), (196, 108), (192, 104)):
+        _px(x, y, outline)
+    return out
+
+
+def build_listen_synth(idle_blink_path: Path, sheet_path: Path | None = None) -> None:
+    """Synthesize a crisp swaying listen.gif from idle_blink + pixel headphones."""
+    STATES_OUT_DIR.mkdir(parents=True, exist_ok=True)
+    print("[listen-synth]")
+    base = fit_to_canvas(_load_cutout(idle_blink_path))
+    char_layer, left_sp, right_sp = split_character_and_sparkles(base)
+    char_dim = _draw_pixel_earcups(char_layer, glow_bright=False)
+    char_hi = _draw_pixel_earcups(char_layer, glow_bright=True)
+
+    motion = [
+        (0, 0, 0, 0, False, 210),
+        (-2, -3, 2, -2, True, 170),
+        (-1, 0, 1, -1, False, 190),
+        (0, 0, 0, 0, False, 210),
+        (2, -3, -2, 2, True, 170),
+        (1, 0, -1, 1, False, 190),
+    ]
+    frames: list[Image.Image] = []
+    durs: list[int] = []
+    for cdx, cdy, ldy, rdy, bright, dur in motion:
+        fr = Image.new("RGBA", (OUT_SIZE, OUT_SIZE), (0, 0, 0, 0))
+        _composite_shifted(fr, char_hi if bright else char_dim, dx=cdx, dy=cdy)
+        _composite_shifted(fr, left_sp, dy=ldy)
+        _composite_shifted(fr, right_sp, dy=rdy)
+        frames.append(fr)
+        durs.append(dur)
+
+    out_gif = STATES_OUT_DIR / "listen.gif"
+    _save_gif(frames, durs, out_gif)
+    mf_path = STATES_OUT_DIR / "manifest.json"
+    mf = json.loads(mf_path.read_text(encoding="utf-8")) if mf_path.is_file() else json.loads(json.dumps(MANIFEST_TEMPLATE))
+    mf.setdefault("states", {})["listen"] = "listen.gif"
+    mf_path.write_text(json.dumps(mf, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Manifest updated: {mf_path}")
+    if sheet_path is not None:
+        with Image.open(out_gif) as dec:
+            pair = []
+            for idx in (1, 4):
+                dec.seek(min(idx, dec.n_frames - 1))
+                pair.append(dec.convert("RGBA"))
+        write_states_sheet([("listen", pair)], sheet_path)
+        print(f"Sheet saved: {sheet_path} ({sheet_path.stat().st_size} bytes)")
+
+
+def build_listen(listen_pair: Path, sheet_path: Path | None = None) -> None:
+    """Build only listen.gif and update manifest.json without overwriting existing clips."""
+    STATES_OUT_DIR.mkdir(parents=True, exist_ok=True)
+    print("[listen]")
+    la_raw, lb_raw = split_horizontal_pair(_load_cutout(listen_pair))
+    listen_a, listen_b = fit_pair_shared_scale(la_raw, lb_raw, bottom_margin=BOTTOM_MARGIN)
+    out_gif = STATES_OUT_DIR / "listen.gif"
+    _save_gif(
+        [
+            listen_a,
+            _shift_canvas(listen_a, dy=-2),
+            listen_a,
+            listen_b,
+            _shift_canvas(listen_b, dy=-2),
+            listen_b,
+        ],
+        [210, 170, 190, 210, 170, 190],
+        out_gif,
+    )
+    mf_path = STATES_OUT_DIR / "manifest.json"
+    mf = json.loads(mf_path.read_text(encoding="utf-8")) if mf_path.is_file() else json.loads(json.dumps(MANIFEST_TEMPLATE))
+    mf.setdefault("states", {})["listen"] = "listen.gif"
+    mf_path.write_text(json.dumps(mf, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Manifest updated: {mf_path}")
+    if sheet_path is not None:
+        with Image.open(out_gif) as dec:
+            pair = []
+            for idx in (0, 3):
+                dec.seek(min(idx, dec.n_frames - 1))
+                pair.append(dec.convert("RGBA"))
+        write_states_sheet([("listen", pair)], sheet_path)
+        print(f"Sheet saved: {sheet_path} ({sheet_path.stat().st_size} bytes)")
+
+
 def build_all(args: argparse.Namespace) -> None:
     STATES_OUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -314,6 +443,9 @@ def build_all(args: argparse.Namespace) -> None:
         STATES_OUT_DIR / "click_shy.gif",
     )
 
+    if args.listen_pair is not None:
+        build_listen(args.listen_pair, None)
+
     # Manifest
     mf_path = STATES_OUT_DIR / "manifest.json"
     mf_path.write_text(json.dumps(MANIFEST_TEMPLATE, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -344,17 +476,32 @@ def build_all(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build 7-state pixel Hajimi GIF pack.")
-    parser.add_argument("--ref", type=Path, required=True)
-    parser.add_argument("--idle-blink", type=Path, required=True)
-    parser.add_argument("--drag-pair", type=Path, required=True)
-    parser.add_argument("--move-pair", type=Path, required=True)
-    parser.add_argument("--turn-pair", type=Path, required=True)
-    parser.add_argument("--click-tsundere", type=Path, required=True)
-    parser.add_argument("--click-happy", type=Path, required=True)
-    parser.add_argument("--click-shy", type=Path, required=True)
+    parser = argparse.ArgumentParser(description="Build 7/8-state pixel Hajimi GIF pack.")
+    parser.add_argument("--ref", type=Path, default=None)
+    parser.add_argument("--idle-blink", type=Path, default=None)
+    parser.add_argument("--drag-pair", type=Path, default=None)
+    parser.add_argument("--move-pair", type=Path, default=None)
+    parser.add_argument("--turn-pair", type=Path, default=None)
+    parser.add_argument("--click-tsundere", type=Path, default=None)
+    parser.add_argument("--click-happy", type=Path, default=None)
+    parser.add_argument("--click-shy", type=Path, default=None)
+    parser.add_argument("--listen-pair", type=Path, default=None)
+    parser.add_argument("--synth-listen", type=Path, default=None)
+    parser.add_argument("--only-listen", action="store_true")
     parser.add_argument("--sheet", type=Path, default=None)
-    build_all(parser.parse_args())
+    args = parser.parse_args()
+    if args.only_listen:
+        if args.synth_listen is not None:
+            build_listen_synth(args.synth_listen, args.sheet)
+            return
+        if args.listen_pair is None:
+            parser.error("--listen-pair or --synth-listen is required with --only-listen")
+        build_listen(args.listen_pair, args.sheet)
+        return
+    for req in ("ref", "idle_blink", "drag_pair", "move_pair", "turn_pair", "click_tsundere", "click_happy", "click_shy"):
+        if getattr(args, req) is None:
+            parser.error(f"--{req.replace('_', '-')} is required unless --only-listen is set")
+    build_all(args)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,8 @@
     "turn": "turn.gif",
     "click_tsundere": "click_tsundere.gif",
     "click_happy": "click_happy.gif",
-    "click_shy": "click_shy.gif"
+    "click_shy": "click_shy.gif",
+    "listen": "listen.gif"
   },
   "move_stride_px": 140
 }

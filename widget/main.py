@@ -129,6 +129,7 @@ from widget.ledger import (
     get_status_snapshot,
     scan_transcripts_today,
 )
+from widget.media_watch import MediaWatcher, compute_listen_spot
 from widget.paths import (
     CUSTOM_QUOTES_PATH,
     DEFAULT_MASCOT_PATH,
@@ -142,9 +143,11 @@ from widget.paths import (
 )
 from widget.pet_states import (
     choose_patrol_target,
+    choose_patrol_target_2d,
     hit_zone,
     load_pixel_manifest,
     resolve_pixel_state_paths,
+    step_patrol_2d,
     step_patrol_x,
 )
 from widget.quotes import (
@@ -249,8 +252,14 @@ class GeminiCatWidget(QWidget):
     _agy_updated = Signal(dict)
     _api_updated = Signal(dict)
     _scan_updated = Signal(dict)
+    _media_updated = Signal(dict)
 
-    def __init__(self, start_server: bool = True, register_hotkey: bool = True) -> None:
+    def __init__(
+        self,
+        start_server: bool = True,
+        register_hotkey: bool = True,
+        start_media_watch: bool = True,
+    ) -> None:
         super().__init__()
         self.cfg: dict[str, Any] = load_config()
         self.sound_player = SoundPlayer()
@@ -262,12 +271,17 @@ class GeminiCatWidget(QWidget):
         self._pixel_movies: dict[str, QMovie] = {}
         self._anim_state = "idle"
         self._anim_state_until = 0.0
-        self._next_idle_action_ts = time.monotonic() + random.uniform(12.0, 22.0)
+        self._next_idle_action_ts = time.monotonic() + (
+            1.5 if self.cfg.get("patrol_enabled", False) else random.uniform(12.0, 22.0)
+        )
         self._patrol_offset_x: float | None = None
+        self._patrol_offset_y: float | None = None
         self._patrol_target_x: float | None = None
+        self._patrol_target_y: float | None = None
         self._patrol_dir = 0
         self._patrol_last_tick_ts = time.monotonic()
         self._loaded_patrol = bool(self.cfg.get("patrol_enabled", False))
+        self._loaded_follow_mode = str(self.cfg.get("follow_mode", "antigravity"))
         self._is_pixel_mascot = False
         self._loaded_mascot_key: tuple[str, str] = ("", "")
         self._loaded_scale = 0.0
@@ -323,6 +337,19 @@ class GeminiCatWidget(QWidget):
         self._rub_heart_ts = 0.0
         self._rub_cooldown_until = 0.0
         self._last_interaction_quote = ""
+        self._music_info: dict[str, Any] = {
+            "playing": False,
+            "app": "",
+            "title": "",
+            "artist": "",
+            "window": None,
+        }
+        self._music_arrived = False
+        self._music_face_flipped: bool | None = None
+        self._music_last_announced_key = ""
+        self._music_reapproach_after = 0.0
+        self._music_note_ts = 0.0
+        self._media_watcher: MediaWatcher | None = None
 
         # Thinking indicator
         self._thinking_until = 0.0
@@ -397,6 +424,14 @@ class GeminiCatWidget(QWidget):
         self._agy_updated.connect(self._on_agy_updated)
         self._api_updated.connect(self._on_api_updated)
         self._scan_updated.connect(self._on_scan_updated)
+        self._media_updated.connect(self._on_media_updated)
+
+        if start_media_watch:
+            self._media_watcher = MediaWatcher(
+                on_update=self._media_updated.emit,
+                get_screen_size=self._primary_screen_size,
+            )
+            self._media_watcher.start()
 
         # Initial placement
         self._reposition_to_anchor(animate=False)
@@ -550,8 +585,37 @@ class GeminiCatWidget(QWidget):
         self._scaled_pm_cache = None
         self.update()
 
-    def _toggle_patrol(self, enabled: bool | None = None) -> None:
+    def _start_patrol_leg(self) -> None:
+        l, t, r, b, minimized = self._target_bounds()
+        if minimized:
+            return
+        mr = self._mascot_rect()
+        max_ox = max(8.0, float(r - l) - mr.width() - 8.0)
+        max_oy = max(42.0, float(b - t) - mr.height() - 12.0)
+        if self._patrol_offset_x is None:
+            self._patrol_offset_x = max(8.0, min(max_ox, float(self.x() + mr.left() - l)))
+        if self.cfg.get("follow_mode", "antigravity") == "desktop":
+            if self._patrol_offset_y is None:
+                self._patrol_offset_y = max(42.0, min(max_oy, float(self.y() + mr.top() - t)))
+            tx, ty = choose_patrol_target_2d(
+                self._patrol_offset_x, self._patrol_offset_y, 8.0, max_ox, 42.0, max_oy
+            )
+            self._patrol_target_x = tx
+            self._patrol_target_y = ty
+        else:
+            self._patrol_offset_y = None
+            self._patrol_target_y = None
+            self._patrol_target_x = choose_patrol_target(self._patrol_offset_x, 8.0, max_ox)
+        self._set_anim_state("move")
+
+    def _toggle_patrol(self, enabled: bool | None = None, switch_to_desktop: bool = False) -> None:
         want = (not bool(self.cfg.get("patrol_enabled", False))) if enabled is None else bool(enabled)
+        if switch_to_desktop and want:
+            self.cfg["follow_mode"] = "desktop"
+            self._loaded_follow_mode = "desktop"
+            if self._a_follow_exists():
+                self._a_follow.setChecked(False)
+            self._sync_zorder_mode(0)
         self.cfg["patrol_enabled"] = want
         self._loaded_patrol = want
         save_config(self.cfg)
@@ -560,16 +624,25 @@ class GeminiCatWidget(QWidget):
         if self._settings_dlg and self._settings_dlg.isVisible():
             self._settings_dlg.sync_mascot_controls()
         if want:
-            l, _, r, _, _ = self._target_bounds()
+            l, t, r, b, _ = self._target_bounds()
             mr = self._mascot_rect()
-            max_off = max(8.0, float(r - l) - mr.width() - 8.0)
-            self._patrol_offset_x = max(8.0, min(max_off, float(self.x() + mr.left() - l)))
-            self._patrol_target_x = None
+            max_ox = max(8.0, float(r - l) - mr.width() - 8.0)
+            max_oy = max(42.0, float(b - t) - mr.height() - 12.0)
+            self._patrol_offset_x = max(8.0, min(max_ox, float(self.x() + mr.left() - l)))
+            if self.cfg.get("follow_mode", "antigravity") == "desktop":
+                self._patrol_offset_y = max(42.0, min(max_oy, float(self.y() + mr.top() - t)))
+            else:
+                self._patrol_offset_y = None
+            if self.bubble.visible and not self.bubble.cost_bubble_active:
+                self._turn_close_timer.stop()
+                self.bubble.visible = False
             self._patrol_dir = 0
-            self._next_idle_action_ts = time.monotonic() + 1.5
+            self._start_patrol_leg()
         else:
             self._patrol_offset_x = None
+            self._patrol_offset_y = None
             self._patrol_target_x = None
+            self._patrol_target_y = None
             self._patrol_dir = 0
             if self._anim_state == "move":
                 self._set_anim_state("idle")
@@ -653,8 +726,22 @@ class GeminiCatWidget(QWidget):
         self._tray = tray
 
     def _toggle_follow_mode(self, checked: bool) -> None:
-        self.cfg["follow_mode"] = "antigravity" if checked else "desktop"
+        new_mode = "antigravity" if checked else "desktop"
+        self.cfg["follow_mode"] = new_mode
+        self._loaded_follow_mode = new_mode
         save_config(self.cfg)
+        if self.cfg.get("patrol_enabled", False):
+            self._patrol_target_x = None
+            self._patrol_target_y = None
+            self._patrol_dir = 0
+            if new_mode == "desktop":
+                _, t, _, b, _ = self._target_bounds()
+                mr = self._mascot_rect()
+                max_oy = max(42.0, float(b - t) - mr.height() - 12.0)
+                self._patrol_offset_y = max(42.0, min(max_oy, float(self.y() + mr.top() - t)))
+            else:
+                self._patrol_offset_y = None
+            self._next_idle_action_ts = time.monotonic() + 1.0
         self._follow_hidden = False
         self._sync_zorder_mode(self._tracked_hwnd)
         if not self._user_hidden:
@@ -725,6 +812,22 @@ class GeminiCatWidget(QWidget):
             return geo.left(), geo.top(), geo.right(), geo.bottom(), False
         return 0, 0, 1280, 720, False
 
+    def _primary_screen_size(self) -> tuple[int, int]:
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            return int(geo.width()), int(geo.height())
+        return 1536, 912
+
+    def _on_media_updated(self, info: dict[str, Any]) -> None:
+        self._music_info = dict(info)
+        if not info.get("playing") or not self.cfg.get("music_react_enabled", True):
+            self._music_arrived = False
+            self._music_face_flipped = None
+            self._music_last_announced_key = ""
+            if self._anim_state == "listen":
+                self._set_anim_state("idle")
+
     def _geometry_snapshot(self) -> dict[str, Any]:
         mode = self.cfg.get("follow_mode", "antigravity")
         l, t, r, b, minimized = self._target_bounds()
@@ -740,6 +843,9 @@ class GeminiCatWidget(QWidget):
             "mascot_preset": str(self.cfg.get("mascot_preset") or "default"),
             "anim_state": self._anim_state,
             "patrol_enabled": bool(self.cfg.get("patrol_enabled", False)),
+            "music_playing": bool(self._music_info.get("playing")),
+            "music_title": str(self._music_info.get("title") or ""),
+            "music_window_found": self._music_info.get("window") is not None,
             "tracked_hwnd": int(self._tracked_hwnd),
             "owner_hwnd": int(real_owner),
             "topmost": bool(is_window_topmost(widget_hwnd)),
@@ -764,7 +870,13 @@ class GeminiCatWidget(QWidget):
             mascot_left = left + float(ox)
             mascot_left = max(left + 4.0, min(right - mr.width() - 4.0, mascot_left))
 
-        if snap_v == "top":
+        if (
+            self.cfg.get("patrol_enabled", False)
+            and self.cfg.get("follow_mode", "antigravity") == "desktop"
+            and self._patrol_offset_y is not None
+        ):
+            mascot_top = max(top + 42.0, min(bottom - 12.0 - mr.height(), top + float(self._patrol_offset_y)))
+        elif snap_v == "top":
             mascot_top = top + 42.0
         elif snap_v == "bottom":
             mascot_top = bottom - 8.0 - mr.height()
@@ -894,6 +1006,11 @@ class GeminiCatWidget(QWidget):
         self.cfg["snap_v"] = "bottom"
         self.cfg["offset_x"] = 24
         self.cfg["offset_y"] = 32
+        self._patrol_offset_x = None
+        self._patrol_offset_y = None
+        self._patrol_target_x = None
+        self._patrol_target_y = None
+        self._patrol_dir = 0
         self._flipped = False
         save_config(self.cfg)
         self._user_hidden = False
@@ -934,7 +1051,7 @@ class GeminiCatWidget(QWidget):
             self._settings_dlg.refresh_ledger_views()
         # Only update displayed bubble if it's currently showing today stat and NOT protected turn-cost bubble
         if self.bubble.visible and self.bubble.mode == "stat" and not self.bubble.cost_bubble_active and self._cycle_idx == 0:
-            self.show_today_stat(animate_roll=True)
+            self.show_today_stat(animate_roll=True, arm_close=False)
 
     def _on_agy_updated(self, res: dict[str, Any]) -> None:
         self._agy_status = res
@@ -954,10 +1071,17 @@ class GeminiCatWidget(QWidget):
             return "¥", usd * rate, ""
         return "$", usd, ""
 
-    def show_today_stat(self, animate_roll: bool = True) -> None:
+    def _arm_bubble_close(self) -> None:
+        self._turn_close_timer.stop()
+        close_sec = int(self.cfg.get("turn_bubble_close_sec", 6))
+        if close_sec > 0:
+            self._turn_close_timer.start(close_sec * 1000)
+
+    def show_today_stat(self, animate_roll: bool = True, *, arm_close: bool = True) -> None:
         if not self.cfg.get("bubble_enabled", True) or self.bubble.cost_bubble_active:
             return
-        self._turn_close_timer.stop()
+        if arm_close:
+            self._arm_bubble_close()
         today = self._status.get("today", {})
         total = int(today.get("total_tokens", 0))
         cache_pct = float(self._status.get("cache_ratio", 0.0)) * 100.0
@@ -988,7 +1112,7 @@ class GeminiCatWidget(QWidget):
     def show_last_turn_stat(self) -> None:
         if not self.cfg.get("bubble_enabled", True):
             return
-        self._turn_close_timer.stop()
+        self._arm_bubble_close()
         t = self._status.get("last_turn")
         if not t:
             self.bubble = BubbleState(
@@ -1021,7 +1145,7 @@ class GeminiCatWidget(QWidget):
     def show_quota_or_api(self) -> None:
         if not self.cfg.get("bubble_enabled", True):
             return
-        self._turn_close_timer.stop()
+        self._arm_bubble_close()
         if self._api_status.get("ok"):
             bal = float(self._api_status.get("balance", 0.0))
             cur = self._api_status.get("currency", "CNY")
@@ -1060,7 +1184,7 @@ class GeminiCatWidget(QWidget):
     def show_random_quote(self, cycle_slot: int = 3) -> None:
         if not self.cfg.get("bubble_enabled", True):
             return
-        self._turn_close_timer.stop()
+        self._arm_bubble_close()
         custom = read_json(CUSTOM_QUOTES_PATH, [])
         cat, text = pick_quote(
             self.cfg.get("quote_categories"),
@@ -1099,10 +1223,7 @@ class GeminiCatWidget(QWidget):
             hint=pick_turn_reaction(tok, ratio, str(turn.get("model", ""))),
             cost_bubble_active=True,
         )
-        self._turn_close_timer.stop()
-        close_sec = int(self.cfg.get("turn_bubble_close_sec", 6))
-        if close_sec > 0:
-            self._turn_close_timer.start(close_sec * 1000)
+        self._arm_bubble_close()
 
         self.sound_player.play(
             "turn_done",
@@ -1265,6 +1386,7 @@ class GeminiCatWidget(QWidget):
         elif nxt == 4:
             self.show_random_quote(cycle_slot=4)
         else:
+            self._turn_close_timer.stop()
             self.bubble.visible = False
             self._cycle_idx = -1
             self.update()
@@ -1319,7 +1441,10 @@ class GeminiCatWidget(QWidget):
                 self.toggle_pixel_mascot()
         elif cmd == "patrol":
             enabled = payload.get("enabled") if "enabled" in payload else None
-            self._toggle_patrol(None if enabled is None else bool(enabled))
+            self._toggle_patrol(
+                None if enabled is None else bool(enabled),
+                switch_to_desktop=(payload.get("mode") == "desktop"),
+            )
         elif cmd == "state":
             state_name = str(payload.get("state") or "idle").strip()
             dur = float(payload.get("duration", 2.5) or 0.0)
@@ -1353,54 +1478,223 @@ class GeminiCatWidget(QWidget):
             self._anim_state_until = 0.0
             self._set_anim_state("idle")
 
-        # Autonomous patrol stroll & idle curious look-around
-        idle_ok = (
+        # Autonomous music reaction, patrol stroll, & idle look-around
+        patrol_ok = (
             self.isVisible()
             and not self._dragging
             and not self._hovered
             and not self._menu_open
             and not self.bubble.visible
             and now >= self._dizzy_until
-            and now >= self._thinking_until
         )
-        if idle_ok:
-            if self.cfg.get("patrol_enabled", False):
-                if self._patrol_target_x is not None:
-                    l, t, r, b, minimized = self._target_bounds()
-                    if not minimized:
-                        mr = self._mascot_rect()
-                        max_off = max(8.0, float(r - l) - mr.width() - 8.0)
-                        cur_off = self._patrol_offset_x
-                        if cur_off is None:
-                            cur_off = max(8.0, min(max_off, float(self.x() + mr.left() - l)))
-                        nxt_off, pdir, arrived = step_patrol_x(cur_off, self._patrol_target_x, 68.0 * s, dt)
-                        self._patrol_offset_x = max(8.0, min(max_off, nxt_off))
-                        self._patrol_dir = pdir
-                        if self._anim_state != "move":
-                            self._set_anim_state("move")
-                        target = self._compute_anchor_pos((l, t, r, b))
-                        if target != self.pos():
-                            self.move(target)
-                        dirty = True
-                        if arrived:
+        idle_turn_ok = patrol_ok and now >= self._thinking_until
+        music_active = bool(self.cfg.get("music_react_enabled", True) and self._music_info.get("playing"))
+        can_listen = (
+            self.isVisible()
+            and not self._dragging
+            and now >= self._dizzy_until
+            and self._anim_state_until <= now
+        )
+        can_music_walk = (
+            can_listen
+            and not self._hovered
+            and not self._menu_open
+            and not self.bubble.cost_bubble_active
+        )
+
+        def _announce_music(mode_key: str, quote_kind: str) -> None:
+            title = str(self._music_info.get("title") or "").strip()
+            app = str(self._music_info.get("app") or "").strip()
+            key = f"{mode_key}:{title or app}"
+            if key == self._music_last_announced_key:
+                return
+            self._music_last_announced_key = key
+            if not self.cfg.get("bubble_enabled", True) or self.bubble.cost_bubble_active:
+                return
+            msg = pick_interaction_quote(quote_kind, last_text=self._last_interaction_quote)
+            self._last_interaction_quote = msg
+            if title:
+                short_t = title[:14] + ("…" if len(title) > 14 else "")
+                msg = f"《{short_t}》 {msg}"
+            self.bubble = BubbleState(
+                visible=True,
+                mode="quote",
+                badge="",
+                quote_text=msg,
+                cost_bubble_active=False,
+            )
+            self._cycle_idx = -1
+            self._turn_close_timer.stop()
+            self._turn_close_timer.start(4200)
+            self.update()
+
+        if music_active and can_listen:
+            win_info = self._music_info.get("window")
+            patrol_on = bool(self.cfg.get("patrol_enabled", False))
+            if (
+                patrol_on
+                and isinstance(win_info, dict)
+                and win_info.get("rect")
+                and now >= self._music_reapproach_after
+                and can_music_walk
+            ):
+                l, t, r, b, minimized = self._target_bounds()
+                if not minimized:
+                    mr = self._mascot_rect()
+                    max_ox = max(8.0, float(r - l) - mr.width() - 8.0)
+                    max_oy = max(42.0, float(b - t) - mr.height() - 12.0)
+                    tx, ty, face_flip = compute_listen_spot(win_info["rect"], (l, t, r, b), mr.width(), mr.height())
+                    cur_ox = self._patrol_offset_x
+                    if cur_ox is None:
+                        cur_ox = max(8.0, min(max_ox, float(self.x() + mr.left() - l)))
+                    if self.cfg.get("follow_mode", "antigravity") == "desktop":
+                        cur_oy = self._patrol_offset_y
+                        if cur_oy is None:
+                            cur_oy = max(42.0, min(max_oy, float(self.y() + mr.top() - t)))
+                        if math.hypot(tx - cur_ox, ty - cur_oy) > 14.0:
+                            self._music_arrived = False
+                            self._music_face_flipped = None
+                            self._patrol_target_x = tx
+                            self._patrol_target_y = ty
+                            nxt_ox, nxt_oy, pdir, arrived = step_patrol_2d(cur_ox, cur_oy, tx, ty, 96.0 * s, dt)
+                            self._patrol_offset_x = max(8.0, min(max_ox, nxt_ox))
+                            self._patrol_offset_y = max(42.0, min(max_oy, nxt_oy))
+                            if pdir != 0:
+                                self._patrol_dir = pdir
+                            if self._anim_state != "move":
+                                self._set_anim_state("move")
+                            target = self._compute_anchor_pos((l, t, r, b))
+                            if target != self.pos():
+                                self.move(target)
+                            dirty = True
+                            if arrived:
+                                self._music_arrived = True
+                                self._patrol_target_x = None
+                                self._patrol_target_y = None
+                                self._patrol_dir = 0
+                                self._music_face_flipped = face_flip
+                                set_window_topmost(int(self.winId()), True)
+                                self._set_anim_state("listen")
+                                _announce_music("near", "music_near")
+                        else:
+                            self._music_arrived = True
+                            self._patrol_target_x = None
+                            self._patrol_target_y = None
+                            self._patrol_dir = 0
+                            self._music_face_flipped = face_flip
+                            if self._anim_state != "listen":
+                                set_window_topmost(int(self.winId()), True)
+                                self._set_anim_state("listen")
+                            _announce_music("near", "music_near")
+                    else:
+                        if abs(tx - cur_ox) > 14.0:
+                            self._music_arrived = False
+                            self._music_face_flipped = None
+                            self._patrol_target_x = tx
+                            nxt_ox, pdir, arrived = step_patrol_x(cur_ox, tx, 92.0 * s, dt)
+                            self._patrol_offset_x = max(8.0, min(max_ox, nxt_ox))
+                            if pdir != 0:
+                                self._patrol_dir = pdir
+                            if self._anim_state != "move":
+                                self._set_anim_state("move")
+                            target = self._compute_anchor_pos((l, t, r, b))
+                            if target != self.pos():
+                                self.move(target)
+                            dirty = True
+                            if arrived:
+                                self._music_arrived = True
+                                self._patrol_target_x = None
+                                self._patrol_dir = 0
+                                self._music_face_flipped = face_flip
+                                self._set_anim_state("listen")
+                                _announce_music("near", "music_near")
+                        else:
+                            self._music_arrived = True
                             self._patrol_target_x = None
                             self._patrol_dir = 0
-                            self._set_anim_state("turn", duration=2.4)
-                            self._next_idle_action_ts = now + random.uniform(6.0, 13.0)
-                elif self._anim_state == "idle" and now >= self._next_idle_action_ts:
-                    l, _, r, _, minimized = self._target_bounds()
-                    if not minimized:
-                        mr = self._mascot_rect()
-                        max_off = max(8.0, float(r - l) - mr.width() - 8.0)
-                        if self._patrol_offset_x is None:
-                            self._patrol_offset_x = max(8.0, min(max_off, float(self.x() + mr.left() - l)))
-                        self._patrol_target_x = choose_patrol_target(self._patrol_offset_x, 8.0, max_off)
+                            self._music_face_flipped = face_flip
+                            if self._anim_state != "listen":
+                                self._set_anim_state("listen")
+                            _announce_music("near", "music_near")
+            else:
+                self._music_face_flipped = None
+                self._patrol_target_x = None
+                self._patrol_target_y = None
+                self._patrol_dir = 0
+                if self._anim_state in ("idle", "turn", "move"):
+                    self._set_anim_state("listen")
+                    if not patrol_on or win_info is None:
+                        _announce_music("stay", "music_stay")
+        elif patrol_ok and self.cfg.get("patrol_enabled", False):
+            if self._patrol_target_x is not None:
+                l, t, r, b, minimized = self._target_bounds()
+                if not minimized:
+                    mr = self._mascot_rect()
+                    max_ox = max(8.0, float(r - l) - mr.width() - 8.0)
+                    max_oy = max(42.0, float(b - t) - mr.height() - 12.0)
+                    cur_ox = self._patrol_offset_x
+                    if cur_ox is None:
+                        cur_ox = max(8.0, min(max_ox, float(self.x() + mr.left() - l)))
+                    if (
+                        self.cfg.get("follow_mode", "antigravity") == "desktop"
+                        and self._patrol_target_y is not None
+                        and self._patrol_offset_y is not None
+                    ):
+                        nxt_ox, nxt_oy, pdir, arrived = step_patrol_2d(
+                            cur_ox, self._patrol_offset_y,
+                            self._patrol_target_x, self._patrol_target_y,
+                            96.0 * s, dt,
+                        )
+                        self._patrol_offset_x = max(8.0, min(max_ox, nxt_ox))
+                        self._patrol_offset_y = max(42.0, min(max_oy, nxt_oy))
+                    else:
+                        nxt_ox, pdir, arrived = step_patrol_x(cur_ox, self._patrol_target_x, 92.0 * s, dt)
+                        self._patrol_offset_x = max(8.0, min(max_ox, nxt_ox))
+                    if pdir != 0:
+                        self._patrol_dir = pdir
+                    if self._anim_state != "move":
                         self._set_anim_state("move")
+                    target = self._compute_anchor_pos((l, t, r, b))
+                    if target != self.pos():
+                        self.move(target)
+                    dirty = True
+                    if arrived:
+                        self._patrol_target_x = None
+                        self._patrol_target_y = None
+                        self._patrol_dir = 0
+                        if random.random() < 0.25:
+                            self._set_anim_state("click_happy", duration=1.6)
+                            self._trigger_hop(0.5)
+                        else:
+                            self._set_anim_state("turn", duration=1.8)
+                        self._next_idle_action_ts = now + random.uniform(3.5, 6.5)
             elif self._anim_state == "idle" and now >= self._next_idle_action_ts:
-                self._set_anim_state("turn", duration=2.4)
-                self._next_idle_action_ts = now + random.uniform(16.0, 28.0)
-        elif self._patrol_dir != 0 and not self._dragging:
+                self._start_patrol_leg()
+        elif not patrol_ok and self._anim_state == "move" and not self._dragging:
             self._patrol_dir = 0
+            self._set_anim_state("idle")
+        elif idle_turn_ok and self._anim_state == "idle" and now >= self._next_idle_action_ts:
+            self._set_anim_state("turn", duration=2.4)
+            self._next_idle_action_ts = now + random.uniform(16.0, 28.0)
+
+        # Spawn gently floating outlined music notes while listening
+        if self._anim_state == "listen" and (now - self._music_note_ts) >= 0.55:
+            self._music_note_ts = now
+            mr = self._mascot_rect()
+            self._particles.append({
+                "x": mr.center().x() + random.uniform(-mr.width() * 0.28, mr.width() * 0.28),
+                "y": mr.top() + mr.height() * 0.20 + self._hop_y + self._drag_lift_y,
+                "vx": random.uniform(-0.35, 0.35) * s,
+                "vy": -1.15 * s,
+                "size": random.uniform(5.2, 6.6) * s,
+                "life": 1.65,
+                "max_life": 1.65,
+                "color": random.choice(("#FFD94A", "#FF6EB4", "#5CE1FF", "#B49BFF")),
+                "kind": "note",
+            })
+            if len(self._particles) > 80:
+                del self._particles[:-80]
+            dirty = True
 
         # Relax gentle rub squish shortly after mouse stops rubbing
         if (
@@ -1440,9 +1734,12 @@ class GeminiCatWidget(QWidget):
                 self._squish_vy -= 0.14 * impact
             dirty = True
 
-        # Spring physics for pendulum drag tilt & dizzy wobble
+        # Spring physics for pendulum drag tilt, music groove sway & dizzy wobble
         if now < self._dizzy_until:
             eff_target = math.sin(self._phase * 3.4) * 11.0 * max(0.25, (self._dizzy_until - now) / 3.2)
+            dirty = True
+        elif self._anim_state == "listen" and not self._dragging and not self._hovered:
+            eff_target = math.sin(self._phase * 1.45) * 3.8
             dirty = True
         else:
             if self._dragging:
@@ -1494,10 +1791,16 @@ class GeminiCatWidget(QWidget):
                 life = float(p["life"]) - 0.033
                 if life <= 0:
                     continue
-                vy = float(p["vy"]) + gravity
-                p["x"] = float(p["x"]) + float(p["vx"])
-                p["y"] = float(p["y"]) + vy
-                p["vy"] = vy
+                if str(p["kind"]) == "note":
+                    vy = max(-1.8 * s, float(p["vy"]) - 0.025 * s)
+                    p["x"] = float(p["x"]) + float(p["vx"]) * 0.35 + math.sin(self._phase * 2.0 + float(p["max_life"]) * 10.0) * 0.45 * s
+                    p["y"] = float(p["y"]) + vy
+                    p["vy"] = vy
+                else:
+                    vy = float(p["vy"]) + gravity
+                    p["x"] = float(p["x"]) + float(p["vx"])
+                    p["y"] = float(p["y"]) + vy
+                    p["vy"] = vy
                 p["life"] = life
                 alive.append(p)
             self._particles = alive
@@ -1539,6 +1842,19 @@ class GeminiCatWidget(QWidget):
                 u = max(1.5, round(r * 0.42))
                 painter.setPen(Qt.NoPen)
                 for dx, dy in ((-1, -1), (1, -1), (-1.5, 0), (-0.5, 0), (0.5, 0), (1.5, 0), (-0.5, 1), (0.5, 1)):
+                    painter.drawRect(QRectF(x + dx * u, y + dy * u, u, u))
+                painter.setPen(QPen(QColor("#3B2D7A"), 1.0))
+            elif kind == "note":
+                u = max(1.8, round(r * 0.38))
+                blocks = ((-1.0, 1.0), (0.0, 1.0), (-1.0, 2.0), (0.0, 2.0), (0.0, 0.0), (0.0, -1.0), (0.0, -2.0), (1.0, -2.0), (2.0, -1.0))
+                edge_col = QColor("#3B2D7A")
+                edge_col.setAlpha(alpha)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(edge_col)
+                for dx, dy in blocks:
+                    painter.drawRect(QRectF(x + dx * u - 1.2, y + dy * u - 1.2, u + 2.4, u + 2.4))
+                painter.setBrush(color)
+                for dx, dy in blocks:
                     painter.drawRect(QRectF(x + dx * u, y + dy * u, u, u))
                 painter.setPen(QPen(QColor("#3B2D7A"), 1.0))
             else:
@@ -1600,11 +1916,12 @@ class GeminiCatWidget(QWidget):
             anchor_x = mr.center().x()
             anchor_y = mr.bottom() + breath_y + self._hop_y + self._drag_lift_y
 
-            draw_flipped = (
-                (self._patrol_dir > 0)
-                if (self._anim_state == "move" and self._patrol_dir != 0)
-                else self._flipped
-            )
+            if self._anim_state == "listen" and self._music_face_flipped is not None:
+                draw_flipped = self._music_face_flipped
+            elif self._anim_state == "move" and self._patrol_dir != 0:
+                draw_flipped = self._patrol_dir > 0
+            else:
+                draw_flipped = self._flipped
             flip_x = -1.0 if draw_flipped else 1.0
             dpr = self.devicePixelRatioF()
             tw = max(1, int(mr.width() * dpr))
@@ -1897,12 +2214,19 @@ class GeminiCatWidget(QWidget):
         if was_dragging:
             if was_mascot:
                 self._patrol_target_x = None
+                self._patrol_target_y = None
                 self._patrol_dir = 0
+                if self._music_info.get("playing"):
+                    self._music_reapproach_after = time.monotonic() + 25.0
                 if self.cfg.get("patrol_enabled", False):
-                    l, _, r, _, _ = self._target_bounds()
+                    l, t, r, b, _ = self._target_bounds()
                     mr = self._mascot_rect()
-                    max_off = max(8.0, float(r - l) - mr.width() - 8.0)
-                    self._patrol_offset_x = max(8.0, min(max_off, float(self.x() + mr.left() - l)))
+                    max_ox = max(8.0, float(r - l) - mr.width() - 8.0)
+                    max_oy = max(42.0, float(b - t) - mr.height() - 12.0)
+                    self._patrol_offset_x = max(8.0, min(max_ox, float(self.x() + mr.left() - l)))
+                    if self.cfg.get("follow_mode", "antigravity") == "desktop":
+                        self._patrol_offset_y = max(42.0, min(max_oy, float(self.y() + mr.top() - t)))
+                    self._next_idle_action_ts = time.monotonic() + 2.5
             self._apply_quarter_zone_snap()
             if was_mascot:
                 self._squish_vx += 0.13
@@ -2071,6 +2395,8 @@ class GeminiCatWidget(QWidget):
         a_patrol.setCheckable(True)
         a_patrol.setChecked(bool(self.cfg.get("patrol_enabled", False)))
         a_patrol.triggered.connect(lambda checked: self._toggle_patrol(checked))
+        if not (self.cfg.get("follow_mode", "antigravity") == "desktop" and self.cfg.get("patrol_enabled", False)):
+            menu.addAction("🌍 全桌面自由巡逻", lambda: self._toggle_patrol(True, switch_to_desktop=True))
         menu.addSeparator()
         menu.addAction("🔄 立即刷新数据", self.refresh_all_async)
         menu.addAction("📍 重置位置到右下角", self.reset_position)
@@ -2111,8 +2437,26 @@ class GeminiCatWidget(QWidget):
         if hasattr(self, "_a_pixel") and self._a_pixel is not None:
             self._a_pixel.setChecked(str(self.cfg.get("mascot_preset") or "default") == "pixel_mini")
         want_patrol = bool(self.cfg.get("patrol_enabled", False))
+        new_follow = str(self.cfg.get("follow_mode", "antigravity"))
         if want_patrol != self._loaded_patrol:
             self._toggle_patrol(want_patrol)
+        elif new_follow != self._loaded_follow_mode and want_patrol:
+            self._patrol_target_x = None
+            self._patrol_target_y = None
+            self._patrol_dir = 0
+            if new_follow == "desktop":
+                _, t, _, b, _ = self._target_bounds()
+                mr = self._mascot_rect()
+                max_oy = max(42.0, float(b - t) - mr.height() - 12.0)
+                self._patrol_offset_y = max(42.0, min(max_oy, float(self.y() + mr.top() - t)))
+            else:
+                self._patrol_offset_y = None
+            self._next_idle_action_ts = time.monotonic() + 1.0
+        self._loaded_follow_mode = new_follow
+        if not self.cfg.get("music_react_enabled", True) and self._anim_state == "listen":
+            self._music_arrived = False
+            self._music_face_flipped = None
+            self._set_anim_state("idle")
         self._sync_zorder_mode(self._tracked_hwnd)
         new_mascot_key = (
             str(self.cfg.get("mascot_preset") or "default"),
@@ -2132,6 +2476,8 @@ class GeminiCatWidget(QWidget):
         return hasattr(self, "_a_follow") and self._a_follow is not None
 
     def quit_app(self) -> None:
+        if self._media_watcher is not None:
+            self._media_watcher.stop()
         for mv in self._pixel_movies.values():
             mv.stop()
         self._loc_watcher.detach()

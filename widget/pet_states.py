@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ PIXEL_STATE_NAMES: tuple[str, ...] = (
     "click_tsundere",
     "click_happy",
     "click_shy",
+    "listen",
 )
 
 DEFAULT_MANIFEST: dict[str, Any] = {
@@ -111,10 +113,10 @@ def choose_patrol_target(
     chooser = rng or random
     cur = max(lo, min(hi, float(cur_x)))
     for _ in range(8):
-        dist = chooser.uniform(110.0, 280.0)
+        dist = chooser.uniform(160.0, 420.0)
         direction = chooser.choice((-1.0, 1.0))
         cand = max(lo, min(hi, cur + direction * dist))
-        if abs(cand - cur) >= 90.0:
+        if abs(cand - cur) >= 120.0:
             return cand
     # Fall back to whichever side has more room
     return hi if (hi - cur) >= (cur - lo) else lo
@@ -135,3 +137,51 @@ def step_patrol_x(
     if step >= abs(diff):
         return float(target_x), direction, True
     return float(cur_x) + direction * step, direction, False
+
+
+def choose_patrol_target_2d(
+    cur_x: float,
+    cur_y: float,
+    min_x: float,
+    max_x: float,
+    min_y: float,
+    max_y: float,
+    rng: random.Random | None = None,
+) -> tuple[float, float]:
+    """Pick a 2D roaming target inside [min_x, max_x] x [min_y, max_y]."""
+    lo_x, hi_x = float(min_x), max(float(min_x), float(max_x))
+    lo_y, hi_y = float(min_y), max(float(min_y), float(max_y))
+    cx = max(lo_x, min(hi_x, float(cur_x)))
+    cy = max(lo_y, min(hi_y, float(cur_y)))
+    chooser = rng or random
+    for _ in range(12):
+        dx = chooser.choice((-1.0, 1.0)) * chooser.uniform(160.0, 460.0)
+        dy = chooser.uniform(-160.0, 160.0)
+        tx = max(lo_x, min(hi_x, cx + dx))
+        ty = max(lo_y, min(hi_y, cy + dy))
+        if math.hypot(tx - cx, ty - cy) >= 160.0:
+            return tx, ty
+    corners = [(lo_x, lo_y), (hi_x, lo_y), (lo_x, hi_y), (hi_x, hi_y)]
+    return max(corners, key=lambda pt: math.hypot(pt[0] - cx, pt[1] - cy))
+
+
+def step_patrol_2d(
+    cur_x: float,
+    cur_y: float,
+    target_x: float,
+    target_y: float,
+    speed_px_per_sec: float,
+    dt: float,
+) -> tuple[float, float, int, bool]:
+    """Advance (cur_x, cur_y) smoothly toward target. Returns (nx, ny, dir -1|0|1, arrived)."""
+    dx = float(target_x) - float(cur_x)
+    dy = float(target_y) - float(cur_y)
+    dist = math.hypot(dx, dy)
+    if dist <= 1.0:
+        return float(target_x), float(target_y), 0, True
+    facing = -1 if dx < -0.5 else (1 if dx > 0.5 else 0)
+    step = max(0.0, float(speed_px_per_sec)) * max(0.0, float(dt))
+    if step >= dist:
+        return float(target_x), float(target_y), facing, True
+    ratio = step / dist
+    return float(cur_x) + dx * ratio, float(cur_y) + dy * ratio, facing, False
